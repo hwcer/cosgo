@@ -169,13 +169,6 @@ func configExist(name, ext string) (f string, exist bool) {
 
 func logsFileNameFormatter() (name, backup string, expire int64) {
 	_, backup, expire = logger.FileNameFormatterDefault()
-	//日志名跟随配置名：多进程同机部署用 --config server_1.toml 区分实例，
-	//日志也按配置名分文件（server_1.log），不再全挤在 appName 一个文件里；
-	//未指定 --config 时回落程序名（单进程/本地开发形态不变）
-	base := Name()
-	if f := Config.GetString(AppConfigNameConfigFileName); f != "" {
-		base = strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))
-	}
-	name = fmt.Sprintf("%s.log", base)
+	name = fmt.Sprintf("%s.log", Name())
 	return
 }
