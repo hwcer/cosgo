@@ -23,9 +23,14 @@ func SGO(f handle) {
 	Default.SGO(f)
 }
 
+// Ticker 使用默认实例启动一条带防护的轮询协程。
+func Ticker(interval time.Duration, f handle) {
+	Default.Ticker(interval, f)
+}
+
 // Try 使用默认实例同步执行 f,带 recover 保护。
-func Try(f handle) {
-	Default.Try(f)
+func Try(ctx context.Context, f handle) {
+	Default.Try(ctx, f)
 }
 
 // Add 向默认实例的 WaitGroup 添加计数。
