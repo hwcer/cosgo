@@ -24,8 +24,8 @@ func SGO(f handle) {
 }
 
 // Ticker 使用默认实例启动一条带防护的轮询协程。
-func Ticker(interval time.Duration, f handle) {
-	Default.Ticker(interval, f)
+func Ticker(interval time.Duration, f handle) context.CancelFunc {
+	return Default.Ticker(interval, f)
 }
 
 // Try 使用默认实例同步执行 f,带 recover 保护。
