@@ -377,6 +377,32 @@ func BenchmarkZRank(b *testing.B) {
 	}
 }
 
+// 大量同分时随机查询名次，键在计时前生成，避免字符串格式化影响结果。
+func BenchmarkZRankSameScore(b *testing.B) {
+	const count = 100000
+	set, err := New[float64]()
+	if err != nil {
+		b.Fatal(err)
+	}
+	keys := make([]string, count)
+	for i := 0; i < count; i++ {
+		keys[i] = fmt.Sprintf("user_%d", i)
+		if _, err := set.ZAdd(1e14, keys[i]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	rng := rand.New(rand.NewSource(42))
+	order := rng.Perm(count)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		idx := order[i%count]
+		if rank, _ := set.ZRank(keys[idx]); rank != int64(idx) {
+			b.Fatal(idx, rank)
+		}
+	}
+}
+
 func BenchmarkZScore(b *testing.B) {
 	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {

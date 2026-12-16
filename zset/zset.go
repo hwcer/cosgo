@@ -30,7 +30,6 @@ type ZSet[T Number] struct {
 	writer   sync.Mutex
 	storage  Storage[T]
 	batch    AtomicStorage[T]
-	floating bool
 	full     bool
 }
 
@@ -43,13 +42,10 @@ type ZNode[T Number] struct {
 
 // 预检、入榜和更新跳表都使用存储可以还原的分数。
 func (this *ZSet[T]) checkedScore(score T) (T, error) {
-	if !this.floating {
-		return score, nil
-	}
-	if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
+	if this.zsl.floating && (math.IsNaN(float64(score)) || math.IsInf(float64(score), 0)) {
 		return 0, errors.New("zset: non-finite score")
 	}
-	return T(math.Trunc(float64(score))), nil
+	return this.zsl.integerPart(score), nil
 }
 
 // CanEnter 无锁预检新成员，实际写入时重新检查。全量持久化时不能用预检结果跳过写入。
@@ -91,7 +87,7 @@ func (this *ZSet[T]) ZIncr(delta T, key string) (T, error) {
 // 浮点榜跨过 int64 边界后仍用原浮点类型排序，避免越界转换。
 func (this *ZSet[T]) add(old, delta T) (T, error) {
 	sum := old + delta
-	if !this.floating {
+	if !this.zsl.floating {
 		if (delta > 0 && sum < old) || (delta < 0 && sum > old) {
 			return 0, errors.New("zset: score overflow")
 		}
@@ -350,10 +346,8 @@ func (this *ZSet[T]) ZRangeByScoreWithCallback(min, max T, f func(T, string)) {
 // scoreRange 按业务整数分定位区间，再按可见排名截断，防止计入或误删候补。
 func (this *ZSet[T]) scoreRange(min, max T) (int64, int64) {
 	// 与写入保持一致。保留正负无穷作为开放边界，整数类型不经过浮点转换。
-	if this.floating {
-		min = T(math.Trunc(float64(min)))
-		max = T(math.Trunc(float64(max)))
-	}
+	min = this.zsl.integerPart(min)
+	max = this.zsl.integerPart(max)
 	if !(min <= max) {
 		return 0, -1
 	}

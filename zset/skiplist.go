@@ -33,14 +33,14 @@
 // 跳表是一种概率性数据结构，通过多层链表实现 O(log N) 的增删查改。
 // 本实现支持降序（order < 0）和升序（order > 0）两种排列方式。
 //
-// 同分规则：相同分数的元素按插入顺序排列（FIFO，先到先得）。
-// 这通过 insert 时使用 >= / <= 比较（跳过所有同分节点）来实现，
-// 使新元素始终插入在已有同分元素之后。
+// 同分时按到达该分数的序号升序排列。序号只在当前跳表中有效，加载时按返回顺序重建。
 
 package zset
 
 import (
+	"math"
 	"math/rand"
+	"reflect"
 )
 
 // zSkipListMaxLevel 跳表最大层数，32 层可支撑约 42 亿个元素
@@ -60,6 +60,7 @@ type zLevel[T Number] struct {
 type zNode[T Number] struct {
 	id       string      // 元素唯一标识（key）
 	score    T           // 元素分数，决定排序位置
+	sequence uint64      // 同分时先到先排，升降序共用
 	backward *zNode[T]   // 第 0 层的前驱节点指针，用于反向遍历
 	level    []zLevel[T] // 各层索引（值类型切片），level[0] 是最底层
 }
@@ -73,12 +74,14 @@ type zNodeCombo[T Number] struct {
 
 // skipList 跳表
 type skipList[T Number] struct {
-	header *zNode[T]  // 头节点（哨兵节点，不存储实际数据）
-	tail   *zNode[T]  // 尾节点指针，指向最后一个实际节点
-	length int64      // 当前节点总数（不含 header）
-	level  int16      // 当前最高层数（从 1 开始）
-	order  int8       // 排序方向：< 0 降序（高分在前），> 0 升序（低分在前）
-	rng    *rand.Rand // 私有随机源，避免全局 rand 争用
+	header       *zNode[T]  // 头节点（哨兵节点，不存储实际数据）
+	tail         *zNode[T]  // 尾节点指针，指向最后一个实际节点
+	length       int64      // 当前节点总数（不含 header）
+	lastSequence uint64     // 本次建榜以来最近分配的序号
+	level        int16      // 当前最高层数（从 1 开始）
+	order        int8       // 排序方向：< 0 降序（高分在前），> 0 升序（低分在前）
+	floating     bool       // 浮点分数按整数部分定位，整数分数直接比较原值
+	rng          *rand.Rand // 私有随机源，避免全局 rand 争用
 }
 
 // zslCreateNode 创建一个指定层数的跳表节点
@@ -101,8 +104,10 @@ func zslCreateNode[T Number](level int16, score T, id string) *zNode[T] {
 
 // zslCreate 创建并初始化一个空跳表
 func zslCreate[T Number](order int8) *skipList[T] {
+	kind := reflect.TypeOf(T(0)).Kind()
 	this := &skipList[T]{
-		level: 1,
+		floating: kind == reflect.Float32 || kind == reflect.Float64,
+		level:    1,
 		// header 层数为 zSkipListMaxLevel，走 make 分支（仅此一个节点）
 		header: zslCreateNode[T](zSkipListMaxLevel, 0, ""),
 		rng:    rand.New(rand.NewSource(rand.Int63())),
@@ -124,6 +129,15 @@ func (this *skipList[T]) randomLevel() int16 {
 		bits >>= 2
 	}
 	return level
+}
+
+// integerPart 浮点分数向零取整，不转 int64，保留超出 int64 范围的数量级。
+// 整数分数不经过 float64，避免合并超过 2^53 的相邻整数。
+func (this *skipList[T]) integerPart(score T) T {
+	if this.floating {
+		return T(math.Trunc(float64(score)))
+	}
+	return score
 }
 
 // precedesScore 判断 score1 是否在排序中严格排在 score2 前面
@@ -161,8 +175,20 @@ func (this *skipList[T]) rangeExitScore(min, max T) T {
 	return max
 }
 
-// zslInsert 向跳表中插入一个新节点
-// 同分 FIFO：使用 precedesOrEqualScore 跳过所有同分节点，新元素插入在同分组末尾
+// nextSequence 在写锁内或初始化时调用。耗尽时按现有排名重新编号，保持同分次序。
+func (this *skipList[T]) nextSequence() uint64 {
+	if this.lastSequence == math.MaxUint64 {
+		this.lastSequence = 0
+		for n := this.header.level[0].forward; n != nil; n = n.level[0].forward {
+			this.lastSequence++
+			n.sequence = this.lastSequence
+		}
+	}
+	this.lastSequence++
+	return this.lastSequence
+}
+
+// zslInsert 新节点的序号必然最大，直接跳过同分组即可插到组尾。
 func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
 	var update [zSkipListMaxLevel]*zNode[T]
 	var rank [zSkipListMaxLevel]int64
@@ -193,6 +219,7 @@ func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
 	}
 
 	x = zslCreateNode(level, score, id)
+	x.sequence = this.nextSequence()
 	for i := int16(0); i < level; i++ {
 		x.level[i].forward = update[i].level[i].forward
 		update[i].level[i].forward = x
@@ -239,33 +266,39 @@ func (this *skipList[T]) zslDeleteNode(x *zNode[T], update *[zSkipListMaxLevel]*
 	this.length--
 }
 
-// locate 先按分数找到同分组，再按节点指针定位成员。返回从 0 开始的排名。
-// 写入前保存各层前驱，持久化成功后可直接摘除同一节点。
+// locate 按整数分和序号逐层定位，用节点指针确认身份。同分组也能在高层跳转。
+// 返回从 0 开始的排名。写入时收集各层前驱，持久化成功后再摘除原节点。
 func (this *skipList[T]) locate(target *zNode[T], update *[zSkipListMaxLevel]*zNode[T]) int64 {
 	var rank int64
+	score := this.integerPart(target.score)
 	x := this.header
 	for i := this.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil && this.precedesScore(x.level[i].forward.score, target.score) {
+		for next := x.level[i].forward; next != nil; next = x.level[i].forward {
+			if next == target {
+				if update == nil {
+					return rank + x.level[i].span - 1
+				}
+				break // 写操作继续下探，补齐低层前驱
+			}
+			part := this.integerPart(next.score)
+			if part == score {
+				if next.sequence >= target.sequence {
+					break
+				}
+			} else if !this.precedesScore(part, score) {
+				break
+			}
 			rank += x.level[i].span
-			x = x.level[i].forward
+			x = next
 		}
 		if update != nil {
 			update[i] = x
 		}
 	}
-	for x.level[0].forward != nil && x.level[0].forward.score == target.score {
-		x = x.level[0].forward
-		if x == target {
-			return rank
-		}
-		if update != nil {
-			for i := 0; i < len(x.level); i++ {
-				update[i] = x
-			}
-		}
-		rank++
+	if x.level[0].forward != target {
+		return -1
 	}
-	return -1
+	return rank
 }
 
 // zslElement 获取指定 0-based 排名的节点，O(log n)

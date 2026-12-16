@@ -80,8 +80,6 @@ func New[T Number](opts ...Option) (*ZSet[T], error) {
 		return nil, errors.New("zset: full storage requires WithStorage")
 	}
 	z := &ZSet[T]{dict: make(map[string]*zNode[T]), zsl: zslCreate[T](o.order), maxSize: int64(o.maxSize)}
-	kind := reflect.TypeOf(T(0)).Kind()
-	z.floating = kind == reflect.Float32 || kind == reflect.Float64
 	if z.maxSize > 0 {
 		z.capacity = z.maxSize + int64(o.reserveSize)
 	}

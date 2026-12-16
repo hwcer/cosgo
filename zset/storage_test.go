@@ -168,6 +168,11 @@ func TestStorageControlsTies(t *testing.T) {
 	store := orderedStorage{mapStorage[int64]{"a": 7, "b": 7, "z": 7, "low": 1}, []string{"z", "b", "a"}}
 	opts := []Option{WithMaxSize(1), WithReserveSize(2), WithFullStorage()}
 	z := newTestSet(t, append(opts, WithStorage(store))...)
+	for i, key := range store.keys {
+		if got := z.dict[key].sequence; got != uint64(i+1) {
+			t.Fatalf("候补与榜内成员应按加载顺序编号，key=%s sequence=%d", key, got)
+		}
+	}
 	for _, key := range store.keys {
 		if k, _ := z.ZElement(0); k != key {
 			t.Fatalf("同分递补顺序不符，得到 %q，预期 %q", k, key)
@@ -181,6 +186,72 @@ func TestStorageControlsTies(t *testing.T) {
 		store.keys = keys
 		if z, err := New[int64](append(opts, WithStorage(store))...); err == nil || z != nil {
 			t.Fatalf("应拒绝重复、乱序或超量结果 %v", keys)
+		}
+	}
+}
+
+func TestSequenceRebuiltOnLoad(t *testing.T) {
+	for _, order := range []int8{-1, 1} {
+		store := orderedStorage{mapStorage[int64]{"a": 7, "b": 7, "z": 7}, []string{"z", "b", "a"}}
+		z := newTestSet(t, WithOrder(order), WithStorage(store), WithFullStorage())
+		add := func(key string) {
+			t.Helper()
+			if _, err := z.ZAdd(7, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		add("z")
+		if z.dict["z"].sequence != 1 || z.zsl.lastSequence != 3 {
+			t.Fatal("重复写同分不应消耗序号")
+		}
+		if _, err := z.ZIncr(1, "z"); err != nil {
+			t.Fatal(err)
+		}
+		add("z")
+		if ok, err := z.ZRem("b"); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		add("b")
+		for i, key := range []string{"a", "z", "b"} {
+			if rank, _ := z.ZRank(key); rank != int64(i) {
+				t.Fatal(order, key, rank)
+			}
+		}
+		// 模拟重启，存储返回的顺序与上个实例、键的字典序均不同。
+		store.keys = []string{"b", "z", "a"}
+		z = newTestSet(t, WithOrder(order), WithStorage(store), WithFullStorage())
+		add("new")
+		for i, key := range []string{"b", "z", "a", "new"} {
+			rank, score := z.ZRank(key)
+			if rank != int64(i) || score != 7 || z.dict[key].sequence != uint64(i+1) {
+				t.Fatal(order, key, rank, score, z.dict[key].sequence)
+			}
+		}
+	}
+}
+
+func TestSequenceOverflowPreservesOrder(t *testing.T) {
+	for _, order := range []int8{-1, 1} {
+		z := newTestSet(t, WithOrder(order))
+		for _, key := range []string{"z", "a", "b"} {
+			if _, err := z.ZAdd(7, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		z.zsl.lastSequence = math.MaxUint64 - 1
+		if _, err := z.ZAdd(7, "last"); err != nil || z.dict["last"].sequence != math.MaxUint64 {
+			t.Fatal(err)
+		}
+		if _, err := z.ZAdd(7, "next"); err != nil {
+			t.Fatal(err)
+		}
+		for i, key := range []string{"z", "a", "b", "last", "next"} {
+			if rank, _ := z.ZRank(key); rank != int64(i) || z.dict[key].sequence != uint64(i+1) {
+				t.Fatal(order, key, rank, z.dict[key].sequence)
+			}
+		}
+		if ok, err := z.ZRem("last"); !ok || err != nil {
+			t.Fatal(ok, err)
 		}
 	}
 }
@@ -506,7 +577,7 @@ func TestIndexMismatchStopsBeforeStorage(t *testing.T) {
 		if missing {
 			delete(z.dict, "a")
 		} else {
-			z.dict["a"] = &zNode[int64]{id: "a", score: 100}
+			z.dict["a"] = &zNode[int64]{id: "a", score: 100, sequence: z.dict["a"].sequence}
 		}
 		before := z.ZRange(0, -1)
 		if _, err := z.ZAdd(101, "a"); !errors.Is(err, ErrIndexMismatch) {
@@ -526,6 +597,113 @@ func TestIndexMismatchStopsBeforeStorage(t *testing.T) {
 		}
 		if !reflect.DeepEqual(before, z.ZRange(0, -1)) || len(store) != 2 || store["a"] != 100 || store["b"] != 100 {
 			t.Fatal(z.ZRange(0, -1), store)
+		}
+	}
+}
+
+// 模拟同一整数分组内的小数偏移。高层不能跳过目标，底层不能因小数不同提前停止。
+func TestLocateIntegerBoundary(t *testing.T) {
+	for _, order := range []int8{-1, 1} {
+		for _, base := range []float64{-1e14, -100, 0, 100, 1e14} {
+			list := zslCreate[float64](order)
+			list.rng.Seed(42)
+			list.zslInsert(base-float64(order), "before")
+			list.zslInsert(base+float64(order), "after")
+			var nodes []*zNode[float64]
+			for i := 0; i < 32; i++ {
+				nodes = append(nodes, list.zslInsert(base, strconv.Itoa(i)))
+			}
+			// 直接在跳表层注入偏移，保持整数分组和组内次序不变。
+			for i, node := range nodes {
+				node.score += math.Copysign(float64(i%3)/4, base)
+			}
+			for i, node := range nodes {
+				var update [zSkipListMaxLevel]*zNode[float64]
+				want := int64(i + 1)
+				if list.locate(node, nil) != want || list.locate(node, &update) != want {
+					t.Fatalf("order=%d base=%g key=%s", order, base, node.id)
+				}
+				for level := range node.level {
+					if update[level] == nil || update[level].level[level].forward != node {
+						t.Fatal(order, base, node.id, level)
+					}
+				}
+			}
+		}
+	}
+}
+
+// 大数的相邻浮点值可相差多个整数。只移动指定节点，保留两侧分数和同分顺序。
+func TestLocateAdjacentFloatScores(t *testing.T) {
+	for _, order := range []int8{-1, 1} {
+		testLocateAdjacent(t, order, 1e30, math.Nextafter(1e30, 0), math.Nextafter(1e30, math.Inf(1)))
+		testLocateAdjacent(t, order, 1e14, math.Nextafter32(1e14, 0), math.Nextafter32(1e14, math.MaxFloat32))
+	}
+}
+
+func testLocateAdjacent[T ~float32 | ~float64](t *testing.T, order int8, base, low, high T) {
+	t.Helper()
+	store := mapStorage[T]{}
+	z, err := New[T](WithOrder(order), WithStorage(store), WithFullStorage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.zsl.rng.Seed(42)
+	first, last := low, high
+	if order < 0 {
+		first, last = high, low
+	}
+	add := func(key string, score T) {
+		t.Helper()
+		if got, err := z.ZAdd(score, key); err != nil || got != score {
+			t.Fatal(key, got, err)
+		}
+	}
+	add("first", first)
+	add("last", last)
+	want := []string{"first"}
+	for i := 0; i < 128; i++ {
+		key := strconv.Itoa(i)
+		add(key, base)
+		if key != "63" {
+			want = append(want, key)
+		}
+	}
+	want = append(want, "last")
+	// 逐一验证只读查名次和写操作定位的结果相同，且各层前驱能摘除目标。
+	for i := 0; i < 128; i++ {
+		key := strconv.Itoa(i)
+		node := z.dict[key]
+		var update [zSkipListMaxLevel]*zNode[T]
+		rank := z.zsl.locate(node, &update)
+		if got, score := z.ZRank(key); got != int64(i+1) || score != base || rank != got {
+			t.Fatal(order, key, rank, got, score)
+		}
+		for level := range node.level {
+			if update[level] == nil || update[level].level[level].forward != node {
+				t.Fatal(order, key, level)
+			}
+		}
+	}
+	add("63", last)
+	if got, err := z.ZIncr(first-last, "63"); err != nil || got != first {
+		t.Fatal(got, err)
+	}
+	if rank, _ := z.ZRank("63"); rank != 1 || z.ZCard() != 130 {
+		t.Fatal(rank, z.ZCard())
+	}
+	if ok, err := z.ZRem("63"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, ok := store["63"]; ok || len(store) != len(want) || z.ZCard() != int64(len(want)) {
+		t.Fatal(ok, len(store), z.ZCard())
+	}
+	if store["first"] != first || store["last"] != last {
+		t.Fatal(store["first"], store["last"])
+	}
+	for i, key := range want {
+		if got, score := z.ZElement(int64(i)); got != key || score != store[key] {
+			t.Fatal(order, i, got, score, key, store[key])
 		}
 	}
 }
