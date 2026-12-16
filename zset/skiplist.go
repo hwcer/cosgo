@@ -51,30 +51,30 @@ const zSkipListMaxLevel = 32
 const zNodeInlineLevel = 4
 
 // zLevel 跳表节点在某一层的索引信息
-type zLevel struct {
-	forward *zNode // 同层下一个节点的指针
-	span    int64  // 到 forward 节点的距离（跨越的节点数），用于计算排名
+type zLevel[T Number] struct {
+	forward *zNode[T] // 同层下一个节点的指针
+	span    int64     // 到 forward 节点的距离（跨越的节点数），用于计算排名
 }
 
 // zNode 跳表节点
-type zNode struct {
-	id       string   // 元素唯一标识（key）
-	score    int64    // 元素分数，决定排序位置
-	backward *zNode   // 第 0 层的前驱节点指针，用于反向遍历
-	level    []zLevel // 各层索引（值类型切片），level[0] 是最底层
+type zNode[T Number] struct {
+	id       string      // 元素唯一标识（key）
+	score    T           // 元素分数，决定排序位置
+	backward *zNode[T]   // 第 0 层的前驱节点指针，用于反向遍历
+	level    []zLevel[T] // 各层索引（值类型切片），level[0] 是最底层
 }
 
-// zNodeCombo 将 zNode 和前 zNodeInlineLevel 层的 zLevel 打包在一起
+// zNodeCombo 将 zNode[T] 和前 zNodeInlineLevel 层的 zLevel[T] 打包在一起
 // 使得绝大多数节点（层数 ≤ 4）只需一次堆分配
-type zNodeCombo struct {
-	node   zNode
-	levels [zNodeInlineLevel]zLevel
+type zNodeCombo[T Number] struct {
+	node   zNode[T]
+	levels [zNodeInlineLevel]zLevel[T]
 }
 
 // skipList 跳表
-type skipList struct {
-	header *zNode     // 头节点（哨兵节点，不存储实际数据）
-	tail   *zNode     // 尾节点指针，指向最后一个实际节点
+type skipList[T Number] struct {
+	header *zNode[T]  // 头节点（哨兵节点，不存储实际数据）
+	tail   *zNode[T]  // 尾节点指针，指向最后一个实际节点
 	length int64      // 当前节点总数（不含 header）
 	level  int16      // 当前最高层数（从 1 开始）
 	order  int8       // 排序方向：< 0 降序（高分在前），> 0 升序（低分在前）
@@ -83,43 +83,41 @@ type skipList struct {
 
 // zslCreateNode 创建一个指定层数的跳表节点
 // 层数 ≤ zNodeInlineLevel 时使用 combo 结构体，单次堆分配
-// 层数 > zNodeInlineLevel 时回退到 zNode + make([]zLevel)，两次堆分配
-func zslCreateNode(level int16, score int64, id string) *zNode {
+// 层数 > zNodeInlineLevel 时回退到 zNode[T] + make([]zLevel[T])，两次堆分配
+func zslCreateNode[T Number](level int16, score T, id string) *zNode[T] {
 	if level <= zNodeInlineLevel {
-		c := new(zNodeCombo)
+		c := new(zNodeCombo[T])
 		c.node.score = score
 		c.node.id = id
 		c.node.level = c.levels[:level]
 		return &c.node
 	}
-	return &zNode{
+	return &zNode[T]{
 		score: score,
 		id:    id,
-		level: make([]zLevel, level),
+		level: make([]zLevel[T], level),
 	}
 }
 
 // zslCreate 创建并初始化一个空跳表
-func zslCreate(order ...int8) *skipList {
-	zsl := &skipList{
+func zslCreate[T Number](order int8) *skipList[T] {
+	this := &skipList[T]{
 		level: 1,
 		// header 层数为 zSkipListMaxLevel，走 make 分支（仅此一个节点）
-		header: zslCreateNode(zSkipListMaxLevel, 0, ""),
+		header: zslCreateNode[T](zSkipListMaxLevel, 0, ""),
 		rng:    rand.New(rand.NewSource(rand.Int63())),
 	}
-	for i := range zsl.header.level {
-		zsl.header.level[i].span = 1
+	for i := range this.header.level {
+		this.header.level[i].span = 1
 	}
-	if len(order) > 0 {
-		zsl.order = order[0]
-	}
-	return zsl
+	this.order = order
+	return this
 }
 
 // randomLevel 随机生成节点层数
 // 使用私有随机源的单次 Uint64 调用，每 2 bit 决定一层（25% 概率提升）
-func (zsl *skipList) randomLevel() int16 {
-	bits := zsl.rng.Uint64()
+func (this *skipList[T]) randomLevel() int16 {
+	bits := this.rng.Uint64()
 	level := int16(1)
 	for level < zSkipListMaxLevel && bits&3 == 0 {
 		level++
@@ -129,8 +127,8 @@ func (zsl *skipList) randomLevel() int16 {
 }
 
 // precedesScore 判断 score1 是否在排序中严格排在 score2 前面
-func (zsl *skipList) precedesScore(score1, score2 int64) bool {
-	if zsl.order < 0 {
+func (this *skipList[T]) precedesScore(score1, score2 T) bool {
+	if this.order < 0 {
 		return score1 > score2
 	}
 	return score1 < score2
@@ -138,8 +136,8 @@ func (zsl *skipList) precedesScore(score1, score2 int64) bool {
 
 // precedesOrEqualScore 判断 score1 是否排在 score2 前面或与之相等
 // 用于 insert：遍历时跳过所有同分节点，保证 FIFO
-func (zsl *skipList) precedesOrEqualScore(score1, score2 int64) bool {
-	if zsl.order < 0 {
+func (this *skipList[T]) precedesOrEqualScore(score1, score2 T) bool {
+	if this.order < 0 {
 		return score1 >= score2
 	}
 	return score1 <= score2
@@ -147,8 +145,8 @@ func (zsl *skipList) precedesOrEqualScore(score1, score2 int64) bool {
 
 // rangeEntryScore 返回按分数范围查询时的入口分数
 // 降序从 max 进入，升序从 min 进入
-func (zsl *skipList) rangeEntryScore(min, max int64) int64 {
-	if zsl.order < 0 {
+func (this *skipList[T]) rangeEntryScore(min, max T) T {
+	if this.order < 0 {
 		return max
 	}
 	return min
@@ -156,8 +154,8 @@ func (zsl *skipList) rangeEntryScore(min, max int64) int64 {
 
 // rangeExitScore 返回按分数范围查询时的出口分数
 // 降序到 min 结束，升序到 max 结束
-func (zsl *skipList) rangeExitScore(min, max int64) int64 {
-	if zsl.order < 0 {
+func (this *skipList[T]) rangeExitScore(min, max T) T {
+	if this.order < 0 {
 		return min
 	}
 	return max
@@ -165,47 +163,47 @@ func (zsl *skipList) rangeExitScore(min, max int64) int64 {
 
 // zslInsert 向跳表中插入一个新节点
 // 同分 FIFO：使用 precedesOrEqualScore 跳过所有同分节点，新元素插入在同分组末尾
-func (zsl *skipList) zslInsert(score int64, id string) *zNode {
-	var update [zSkipListMaxLevel]*zNode
+func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
+	var update [zSkipListMaxLevel]*zNode[T]
 	var rank [zSkipListMaxLevel]int64
 
-	x := zsl.header
-	for i := zsl.level - 1; i >= 0; i-- {
-		if i == zsl.level-1 {
+	x := this.header
+	for i := this.level - 1; i >= 0; i-- {
+		if i == this.level-1 {
 			rank[i] = 0
 		} else {
 			rank[i] = rank[i+1]
 		}
 		for x.level[i].forward != nil &&
-			zsl.precedesOrEqualScore(x.level[i].forward.score, score) {
+			this.precedesOrEqualScore(x.level[i].forward.score, score) {
 			rank[i] += x.level[i].span
 			x = x.level[i].forward
 		}
 		update[i] = x
 	}
 
-	level := zsl.randomLevel()
-	if level > zsl.level {
-		for i := zsl.level; i < level; i++ {
+	level := this.randomLevel()
+	if level > this.level {
+		for i := this.level; i < level; i++ {
 			rank[i] = 0
-			update[i] = zsl.header
-			update[i].level[i].span = zsl.length
+			update[i] = this.header
+			update[i].level[i].span = this.length
 		}
-		zsl.level = level
+		this.level = level
 	}
 
 	x = zslCreateNode(level, score, id)
-	for i := range level {
+	for i := int16(0); i < level; i++ {
 		x.level[i].forward = update[i].level[i].forward
 		update[i].level[i].forward = x
 		x.level[i].span = update[i].level[i].span - (rank[0] - rank[i])
 		update[i].level[i].span = (rank[0] - rank[i]) + 1
 	}
-	for i := level; i < zsl.level; i++ {
+	for i := level; i < this.level; i++ {
 		update[i].level[i].span++
 	}
 
-	if update[0] == zsl.header {
+	if update[0] == this.header {
 		x.backward = nil
 	} else {
 		x.backward = update[0]
@@ -213,16 +211,16 @@ func (zsl *skipList) zslInsert(score int64, id string) *zNode {
 	if x.level[0].forward != nil {
 		x.level[0].forward.backward = x
 	} else {
-		zsl.tail = x
+		this.tail = x
 	}
 
-	zsl.length++
+	this.length++
 	return x
 }
 
 // zslDeleteNode 从跳表中摘除节点 x，接收数组指针以保持栈分配
-func (zsl *skipList) zslDeleteNode(x *zNode, update *[zSkipListMaxLevel]*zNode) {
-	for i := int16(0); i < zsl.level; i++ {
+func (this *skipList[T]) zslDeleteNode(x *zNode[T], update *[zSkipListMaxLevel]*zNode[T]) {
+	for i := int16(0); i < this.level; i++ {
 		if update[i].level[i].forward == x {
 			update[i].level[i].span += x.level[i].span - 1
 			update[i].level[i].forward = x.level[i].forward
@@ -233,60 +231,37 @@ func (zsl *skipList) zslDeleteNode(x *zNode, update *[zSkipListMaxLevel]*zNode) 
 	if x.level[0].forward != nil {
 		x.level[0].forward.backward = x.backward
 	} else {
-		zsl.tail = x.backward
+		this.tail = x.backward
 	}
-	for zsl.level > 1 && zsl.header.level[zsl.level-1].forward == nil {
-		zsl.level--
+	for this.level > 1 && this.header.level[this.level-1].forward == nil {
+		this.level--
 	}
-	zsl.length--
+	this.length--
 }
 
-// zslDelete 根据 (score, id) 删除指定节点
-// 由于同分 FIFO，需在第 0 层扫描同分组定位目标，同时修正 update 数组
-func (zsl *skipList) zslDelete(score int64, id string) bool {
-	var update [zSkipListMaxLevel]*zNode
-	x := zsl.header
-
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil &&
-			zsl.precedesScore(x.level[i].forward.score, score) {
-			x = x.level[i].forward
-		}
-		update[i] = x
-	}
-
-	for x.level[0].forward != nil && x.level[0].forward.score == score && x.level[0].forward.id != id {
-		x = x.level[0].forward
-		for i := int16(0); i < int16(len(x.level)); i++ {
-			update[i] = x
-		}
-	}
-
-	x = x.level[0].forward
-	if x != nil && x.score == score && x.id == id {
-		zsl.zslDeleteNode(x, &update)
-		return true
-	}
-	return false
-}
-
-// zslRank 获取元素 (score, key) 的 0-based 排名，找不到返回 -1
-func (zsl *skipList) zslRank(score int64, key string) int64 {
+// locate 先按分数找到同分组，再按节点指针定位成员。返回从 0 开始的排名。
+// 写入前保存各层前驱，持久化成功后可直接摘除同一节点。
+func (this *skipList[T]) locate(target *zNode[T], update *[zSkipListMaxLevel]*zNode[T]) int64 {
 	var rank int64
-	x := zsl.header
-
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil &&
-			zsl.precedesScore(x.level[i].forward.score, score) {
+	x := this.header
+	for i := this.level - 1; i >= 0; i-- {
+		for x.level[i].forward != nil && this.precedesScore(x.level[i].forward.score, target.score) {
 			rank += x.level[i].span
 			x = x.level[i].forward
 		}
+		if update != nil {
+			update[i] = x
+		}
 	}
-
-	for x.level[0].forward != nil && x.level[0].forward.score == score {
+	for x.level[0].forward != nil && x.level[0].forward.score == target.score {
 		x = x.level[0].forward
-		if x.id == key {
+		if x == target {
 			return rank
+		}
+		if update != nil {
+			for i := 0; i < len(x.level); i++ {
+				update[i] = x
+			}
 		}
 		rank++
 	}
@@ -294,12 +269,12 @@ func (zsl *skipList) zslRank(score int64, key string) int64 {
 }
 
 // zslElement 获取指定 0-based 排名的节点，O(log n)
-func (zsl *skipList) zslElement(rank int64) *zNode {
+func (this *skipList[T]) zslElement(rank int64) *zNode[T] {
 	target := rank + 1
 	var traversed int64
-	x := zsl.header
+	x := this.header
 
-	for i := zsl.level - 1; i >= 0; i-- {
+	for i := this.level - 1; i >= 0; i-- {
 		for x.level[i].forward != nil && (traversed+x.level[i].span) <= target {
 			traversed += x.level[i].span
 			x = x.level[i].forward
@@ -313,12 +288,12 @@ func (zsl *skipList) zslElement(rank int64) *zNode {
 
 // zslFirstInRange 返回分数范围 [min, max] 内第一个元素的 0-based 排名
 // 不存在时返回 -1。O(log n)
-func (zsl *skipList) zslFirstInRange(min, max int64) int64 {
-	entry := zsl.rangeEntryScore(min, max)
+func (this *skipList[T]) zslFirstInRange(min, max T) int64 {
+	entry := this.rangeEntryScore(min, max)
 	var rank int64
-	x := zsl.header
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil && zsl.precedesScore(x.level[i].forward.score, entry) {
+	x := this.header
+	for i := this.level - 1; i >= 0; i-- {
+		for x.level[i].forward != nil && this.precedesScore(x.level[i].forward.score, entry) {
 			rank += x.level[i].span
 			x = x.level[i].forward
 		}
@@ -332,48 +307,34 @@ func (zsl *skipList) zslFirstInRange(min, max int64) int64 {
 
 // zslLastInRange 返回分数范围 [min, max] 内最后一个元素的 0-based 排名
 // 不存在时返回 -1。O(log n)
-func (zsl *skipList) zslLastInRange(min, max int64) int64 {
-	exit := zsl.rangeExitScore(min, max)
+func (this *skipList[T]) zslLastInRange(min, max T) int64 {
+	exit := this.rangeExitScore(min, max)
 	var rank int64
-	x := zsl.header
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil && zsl.precedesOrEqualScore(x.level[i].forward.score, exit) {
+	x := this.header
+	for i := this.level - 1; i >= 0; i-- {
+		for x.level[i].forward != nil && this.precedesOrEqualScore(x.level[i].forward.score, exit) {
 			rank += x.level[i].span
 			x = x.level[i].forward
 		}
 	}
-	if x == zsl.header || x.score < min || x.score > max {
+	if x == this.header || x.score < min || x.score > max {
 		return -1
 	}
 	return rank - 1
 }
 
-// zslCount 统计分数在 [min, max] 范围内的元素数量
-// 通过两次 O(log n) 的 rank 查找做减法，无需线性遍历
-func (zsl *skipList) zslCount(min, max int64) int64 {
-	first := zsl.zslFirstInRange(min, max)
-	if first < 0 {
-		return 0
-	}
-	last := zsl.zslLastInRange(min, max)
-	if last < 0 {
-		return 0
-	}
-	return last - first + 1
-}
-
 // zslRange 返回排名在 [start, end]（0-based）范围内的节点列表，O(log n + k)
-func (zsl *skipList) zslRange(start, end int64) []ZNode {
+func (this *skipList[T]) zslRange(start, end int64) []ZNode[T] {
 	if start > end {
 		return nil
 	}
 
 	span := (end - start) + 1
-	result := make([]ZNode, 0, span)
+	result := make([]ZNode[T], 0, span)
 
-	x := zsl.header
+	x := this.header
 	var traversed int64
-	for i := zsl.level - 1; i >= 0; i-- {
+	for i := this.level - 1; i >= 0; i-- {
 		for x.level[i].forward != nil && (traversed+x.level[i].span) <= start {
 			traversed += x.level[i].span
 			x = x.level[i].forward
@@ -384,7 +345,7 @@ func (zsl *skipList) zslRange(start, end int64) []ZNode {
 	currentRank := start
 
 	for x != nil && span > 0 {
-		result = append(result, ZNode{
+		result = append(result, ZNode[T]{
 			Score: x.score,
 			Key:   x.id,
 			Rank:  currentRank,
@@ -397,49 +358,13 @@ func (zsl *skipList) zslRange(start, end int64) []ZNode {
 	return result
 }
 
-// zslRangeByScore 返回分数在 [min, max] 范围内的节点列表
-// 先用 O(log n) 的 zslCount 预估容量一次性分配，避免 append 扩容
-func (zsl *skipList) zslRangeByScore(min, max int64) []ZNode {
-	count := zsl.zslCount(min, max)
-	if count == 0 {
-		return nil
-	}
-
-	result := make([]ZNode, 0, count)
-
-	entry := zsl.rangeEntryScore(min, max)
-	x := zsl.header
-	var traversed int64
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil && zsl.precedesScore(x.level[i].forward.score, entry) {
-			traversed += x.level[i].span
-			x = x.level[i].forward
-		}
-	}
-
-	x = x.level[0].forward
-	currentRank := traversed
-
-	for x != nil && x.score >= min && x.score <= max {
-		result = append(result, ZNode{
-			Score: x.score,
-			Key:   x.id,
-			Rank:  currentRank,
-		})
-		x = x.level[0].forward
-		currentRank++
-	}
-
-	return result
-}
-
 // zslDeleteRangeByRank 删除排名在 [start, end]（0-based）范围内的所有节点
-func (zsl *skipList) zslDeleteRangeByRank(start, end int64, dict map[string]int64) int64 {
-	var update [zSkipListMaxLevel]*zNode
+func (this *skipList[T]) zslDeleteRangeByRank(start, end int64, dict map[string]*zNode[T]) int64 {
+	var update [zSkipListMaxLevel]*zNode[T]
 	var traversed, removed int64
-	x := zsl.header
+	x := this.header
 
-	for i := zsl.level - 1; i >= 0; i-- {
+	for i := this.level - 1; i >= 0; i-- {
 		for x.level[i].forward != nil && (traversed+x.level[i].span) <= start {
 			traversed += x.level[i].span
 			x = x.level[i].forward
@@ -450,37 +375,11 @@ func (zsl *skipList) zslDeleteRangeByRank(start, end int64, dict map[string]int6
 	x = x.level[0].forward
 	for x != nil && traversed <= end {
 		next := x.level[0].forward
-		zsl.zslDeleteNode(x, &update)
+		this.zslDeleteNode(x, &update)
 		delete(dict, x.id)
 		removed++
 		traversed++
 		x = next
 	}
-	return removed
-}
-
-// zslDeleteRangeByScore 删除分数在 [min, max] 范围内的所有节点
-func (zsl *skipList) zslDeleteRangeByScore(min, max int64, dict map[string]int64) int64 {
-	var update [zSkipListMaxLevel]*zNode
-	var removed int64
-
-	entry := zsl.rangeEntryScore(min, max)
-	x := zsl.header
-	for i := zsl.level - 1; i >= 0; i-- {
-		for x.level[i].forward != nil && zsl.precedesScore(x.level[i].forward.score, entry) {
-			x = x.level[i].forward
-		}
-		update[i] = x
-	}
-
-	x = x.level[0].forward
-	for x != nil && x.score >= min && x.score <= max {
-		next := x.level[0].forward
-		zsl.zslDeleteNode(x, &update)
-		delete(dict, x.id)
-		removed++
-		x = next
-	}
-
 	return removed
 }

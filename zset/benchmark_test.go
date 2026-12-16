@@ -21,7 +21,7 @@ const (
 // TestBenchmarkMixedReadWrite 综合读写混合测试
 // 模拟真实排行榜场景：10000 用户同时进行分数更新 + 排名查询 + 范围查询
 func TestBenchmarkMixedReadWrite(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newIncrSet(t, WithMaxSize(benchMaxSize))
 
 	// 预热：先填充排行榜
 	for i := range benchUsers {
@@ -93,7 +93,7 @@ func TestBenchmarkMixedReadWrite(t *testing.T) {
 
 // TestBenchmarkPureWrite 纯写入压测
 func TestBenchmarkPureWrite(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(t, WithMaxSize(benchMaxSize))
 	var totalOps atomic.Int64
 
 	var wg sync.WaitGroup
@@ -125,7 +125,7 @@ func TestBenchmarkPureWrite(t *testing.T) {
 
 // TestBenchmarkPureRead 纯读取压测（预填充后并发读）
 func TestBenchmarkPureRead(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(t, WithMaxSize(benchMaxSize))
 	for i := range benchUsers {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -171,7 +171,7 @@ func TestBenchmarkPureRead(t *testing.T) {
 
 // TestBenchmarkHighContention 高争用测试（少量热点 key 被大量协程同时写）
 func TestBenchmarkHighContention(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newIncrSet(t, WithMaxSize(benchMaxSize))
 	for i := range benchUsers {
 		set.ZAdd(int64(i), fmt.Sprintf("user_%d", i))
 	}
@@ -210,7 +210,7 @@ func TestBenchmarkHighContention(t *testing.T) {
 // TestBenchmarkGuardReject 守门员拦截效率测试
 // 大量低分写入被守门员快速拒绝的场景
 func TestBenchmarkGuardReject(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(t, WithMaxSize(benchMaxSize))
 
 	// 预填充高分数据，使守门员分数很高
 	for i := range benchMaxSize {
@@ -237,7 +237,7 @@ func TestBenchmarkGuardReject(t *testing.T) {
 				} else {
 					score = int64(50000 + rng.Intn(50000))
 				}
-				result := set.ZAdd(score, key)
+				result, _ := set.ZAdd(score, key)
 				if result == 0 {
 					rejected.Add(1)
 				} else {
@@ -263,7 +263,7 @@ func TestBenchmarkGuardReject(t *testing.T) {
 // TestBenchmarkLatencyDistribution 延迟分布测试
 // 单独测量各操作的 P50/P99 延迟
 func TestBenchmarkLatencyDistribution(t *testing.T) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newIncrSet(t, WithMaxSize(benchMaxSize))
 	for i := range benchUsers {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -334,7 +334,7 @@ func sortDurations(d []time.Duration) {
 // =============================================================================
 
 func BenchmarkZAdd_NoMaxSize(b *testing.B) {
-	set := New()
+	set := newTestSet(b)
 	for i := range 10000 {
 		set.ZAdd(int64(i), fmt.Sprintf("user_%d", i))
 	}
@@ -345,7 +345,7 @@ func BenchmarkZAdd_NoMaxSize(b *testing.B) {
 }
 
 func BenchmarkZAdd_WithMaxSize(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(i), fmt.Sprintf("user_%d", i))
 	}
@@ -356,7 +356,7 @@ func BenchmarkZAdd_WithMaxSize(b *testing.B) {
 }
 
 func BenchmarkZIncr(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newIncrSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(i), fmt.Sprintf("user_%d", i))
 	}
@@ -367,7 +367,7 @@ func BenchmarkZIncr(b *testing.B) {
 }
 
 func BenchmarkZRank(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -378,7 +378,7 @@ func BenchmarkZRank(b *testing.B) {
 }
 
 func BenchmarkZScore(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -389,7 +389,7 @@ func BenchmarkZScore(b *testing.B) {
 }
 
 func BenchmarkZRange_Top10(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -400,7 +400,7 @@ func BenchmarkZRange_Top10(b *testing.B) {
 }
 
 func BenchmarkZRange_Top100(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -411,7 +411,7 @@ func BenchmarkZRange_Top100(b *testing.B) {
 }
 
 func BenchmarkZElement(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}
@@ -422,7 +422,7 @@ func BenchmarkZElement(b *testing.B) {
 }
 
 func BenchmarkParallel_MixedReadWrite(b *testing.B) {
-	set := NewWithMaxSize(benchMaxSize)
+	set := newIncrSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {
 		set.ZAdd(int64(rand.Intn(100000)), fmt.Sprintf("user_%d", i))
 	}

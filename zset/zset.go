@@ -1,455 +1,391 @@
-// ZSet 有序集合
-//
-// 基于「跳表 + 字典」双维护实现，适合实时排行榜、Top-N 统计等场景。
-//
-// 核心规则：
-//  1. 排序：默认降序（高分在前），可选升序；同分按插入顺序排列（FIFO，先到先得）
-//  2. 守门员：设置 maxSize 后，满员时最后一名为守门员，新成员分数必须严格优于守门员才能入榜
-//  3. 懒淘汰：超出 maxSize 的冗余数据不立即清理，累积到阈值后批量裁剪，以空间换吞吐
+// Package zset 提供基于跳表和字典的并发有序集合，默认降序，同分先到先得。
 package zset
 
 import (
+	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 )
 
-const (
-	// cleanupBufferSize 懒淘汰阈值
-	cleanupBufferSize = 100
-)
+const cleanupBufferSize = 100
 
-// ZSet 有序集合主结构
-type ZSet struct {
-	dict    map[string]int64 // key → score 字典，O(1) 查分数
-	zsl     *skipList        // 跳��，维护排名顺序
-	maxSize int32            // 排行榜人数上限，0 表示不限制
-	guard   guardKeeper      // 守门员（锁内使用）
-	lock    sync.RWMutex     // 读写锁
+// ErrFullStorageRequired 表示未开启全量存储，无法保证增量计算的基准分完整。
+var ErrFullStorageRequired = errors.New("zset: ZIncr requires WithFullStorage")
 
-	// 守门员分数的原子副本，供 CanEnter 无锁预检使用
-	// 与 guard 字段保持同步，在 updateGuard 中同时写入
-	guardScore atomic.Int64
-	guardValid atomic.Int32 // 守门员有效性副本：0=无效，1=有效（与 guard.valid 保持同步）
+// ErrScorePrecision 表示增量无法在目标分数类型中保留。
+var ErrScorePrecision = errors.New("zset: insufficient score precision for increment")
+
+// ErrIndexMismatch 表示成员索引与跳表不一致。停止本次写入，避免残留旧节点。
+var ErrIndexMismatch = errors.New("zset: member index and skip list disagree")
+
+// ZSet 支持可选的容量限制和持久化，通过 New 创建。
+type ZSet[T Number] struct {
+	dict     map[string]*zNode[T] // 成员键直接指向跳表节点，分数只存一份
+	zsl      *skipList[T]
+	maxSize  int64             // 对外可见人数
+	capacity int64             // 可见人数加候补人数，0 表示不限
+	guard    atomic.Pointer[T] // 指向不可变的节点分数，未满时为 nil
+	lock     sync.RWMutex
+	writer   sync.Mutex
+	storage  Storage[T]
+	batch    AtomicStorage[T]
+	floating bool
+	full     bool
 }
 
-// ZNode 范围查询返回的节点
-type ZNode struct {
+// ZNode 范围查询结果，排名从 0 开始。
+type ZNode[T Number] struct {
 	Key   string
 	Rank  int64
-	Score int64
+	Score T
 }
 
-// guardKeeper 守门员结构（锁内使用）
-type guardKeeper struct {
-	score int64
-	key   string
-	valid bool
+// 预检、入榜和更新跳表都使用存储可以还原的分数。
+func (this *ZSet[T]) checkedScore(score T) (T, error) {
+	if !this.floating {
+		return score, nil
+	}
+	if math.IsNaN(float64(score)) || math.IsInf(float64(score), 0) {
+		return 0, errors.New("zset: non-finite score")
+	}
+	return T(math.Trunc(float64(score))), nil
 }
 
-// New 创建有序集合
-// order < 0 降序（默认），order > 0 升序
-func New(order ...int8) *ZSet {
-	var zOrder int8
-	if len(order) > 0 {
-		zOrder = order[0]
-	} else {
-		zOrder = -1
-	}
-	return &ZSet{
-		dict: make(map[string]int64),
-		zsl:  zslCreate(zOrder),
-	}
+// CanEnter 无锁预检新成员，实际写入时重新检查。全量持久化时不能用预检结果跳过写入。
+func (this *ZSet[T]) CanEnter(score T) bool {
+	score, err := this.checkedScore(score)
+	return err == nil && this.canEnter(score)
 }
 
-// NewWithMaxSize 创建带人数限制的有序集合
-func NewWithMaxSize(maxSize int32, order ...int8) *ZSet {
-	s := New(order...)
-	s.maxSize = maxSize
-	return s
+func (this *ZSet[T]) canEnter(score T) bool {
+	guard := this.guard.Load()
+	return guard == nil || this.zsl.precedesScore(score, *guard)
 }
 
-// CanEnter 无锁预检：判断指定分数是否有可能入榜
-// 使用 atomic 读取守门员分数，不获取任何锁
-//
-// 用途：调用方在业务层做快速过滤，避免无效的 ZAdd 写锁竞争
-//
-//	if z.CanEnter(score) {
-//	    z.ZAdd(score, key)
-//	}
-//
-// 注意：guardValid 与 guardScore 是两次独立的原子读，恰逢守门员更新时可能出现
-// 假阳性（返回 true 但实际被拒）或假阴性（返回 false 但实际能入），只适合做允许
-// 丢弃的预过滤，不能替代 ZAdd 的返回值判断
-func (z *ZSet) CanEnter(score int64) bool {
-	if z.maxSize <= 0 {
-		return true
+func (this *ZSet[T]) updateGuard() {
+	if this.capacity == 0 {
+		return
 	}
-	if z.guardValid.Load() == 0 {
-		return true
+	if this.zsl.length < this.capacity {
+		this.guard.Store(nil)
+		return
 	}
-	gs := z.guardScore.Load()
-	if z.zsl.order < 0 {
-		return score > gs
-	}
-	return score < gs
+	this.guard.Store(&this.zsl.zslElement(this.capacity - 1).score)
 }
 
-// canEnter 内部版本（需在锁内调用）
-func (z *ZSet) canEnter(score int64) bool {
-	if z.maxSize <= 0 {
-		return true
-	}
-	if z.zsl.length < int64(z.maxSize) {
-		return true
-	}
-	if !z.guard.valid {
-		return true
-	}
-	return z.compareScores(score, z.guard.score) > 0
+// ZAdd 插入或更新成员，返回实际保存的分数。未启用全量存储且被守门员拒绝时返回 0 和 nil。
+func (this *ZSet[T]) ZAdd(score T, key string) (T, error) {
+	return this.upsert(score, key, false)
 }
 
-// upsert 插入或更新元素的内部实现，由 ZAdd 和 ZIncr 共用
-func (z *ZSet) upsert(key string, newScore int64, exists bool, oldScore int64) int64 {
-	if exists && newScore == oldScore {
-		return newScore
+// ZIncr 仅在启用 WithFullStorage 后可用，未缓存的成员从存储读取原分。有容量限制时，零增量不创建成员。
+func (this *ZSet[T]) ZIncr(delta T, key string) (T, error) {
+	if !this.full {
+		return 0, ErrFullStorageRequired
 	}
+	return this.upsert(delta, key, true)
+}
 
-	canEnter := z.canEnter(newScore)
-	wasFull := z.maxSize > 0 && z.zsl.length >= int64(z.maxSize)
-	isGuard := z.guard.valid && key == z.guard.key
-	wasInSkiplist := false
-
-	if exists {
-		z.dict[key] = newScore
-		wasInSkiplist = z.zsl.zslDelete(oldScore, key)
-		if canEnter || wasInSkiplist {
-			z.zsl.zslInsert(newScore, key)
+// add 两个操作数已向零取整。在 int64 范围内检查整数和能否无损返回 T。
+// 浮点榜跨过 int64 边界后仍用原浮点类型排序，避免越界转换。
+func (this *ZSet[T]) add(old, delta T) (T, error) {
+	sum := old + delta
+	if !this.floating {
+		if (delta > 0 && sum < old) || (delta < 0 && sum > old) {
+			return 0, errors.New("zset: score overflow")
 		}
-	} else if canEnter {
-		z.dict[key] = newScore
-		z.zsl.zslInsert(newScore, key)
-	} else {
-		return 0
+		return sum, nil
 	}
-
-	if z.maxSize > 0 {
-		needUpdateGuard := false
-		if !wasFull && z.zsl.length >= int64(z.maxSize) {
-			needUpdateGuard = true
-		}
-		//满员时只要发生过跳表插入(新成员入榜/旧成员移动)就必须重算守门员,
-		//否则守门员分数陈旧会导致CanEnter假阴性和ZRank误判
-		if wasFull && (canEnter || wasInSkiplist || isGuard) {
-			needUpdateGuard = true
-		}
-		if needUpdateGuard {
-			z.updateGuard()
+	a, b := float64(old), float64(delta)
+	if a >= -0x1p63 && a < 0x1p63 && b >= -0x1p63 && b < 0x1p63 {
+		x, y := int64(old), int64(delta)
+		exact := x + y
+		if !((y > 0 && exact < x) || (y < 0 && exact > x)) {
+			sum = T(exact)
+			if float64(sum) >= 0x1p63 || int64(sum) != exact {
+				return 0, ErrScorePrecision
+			}
+			return sum, nil
 		}
 	}
-
-	z.tryTrimExcess()
-	return newScore
-}
-
-// ZAdd 添加或更新元素，返回最终分数；被守门员拦截返回 0
-func (z *ZSet) ZAdd(score int64, key string) int64 {
-	z.lock.Lock()
-	defer z.lock.Unlock()
-	oldScore, exists := z.dict[key]
-	return z.upsert(key, score, exists, oldScore)
-}
-
-// ZIncr 对指定元素的分数加上增量
-// score=0 对已存在成员是纯读；对不存在的 key 仅在**无限榜**(未设 maxSize)时
-// 创建 0 分成员。设了 maxSize 则一律不创建——含榜未满(守门员无效)的情形:
-// 0 分成员对入榜没有意义,留待首个正增量经正常 upsert 带入
-func (z *ZSet) ZIncr(score int64, key string) int64 {
-	z.lock.Lock()
-	defer z.lock.Unlock()
-	if score == 0 {
-		if currentScore, ok := z.dict[key]; ok {
-			return currentScore
-		}
-		if z.maxSize > 0 {
-			return 0
-		}
-		return z.upsert(key, 0, false, 0)
+	if delta != 0 && sum == old {
+		return 0, ErrScorePrecision
 	}
-	oldScore, exists := z.dict[key]
-	newScore := oldScore + score
-	return z.upsert(key, newScore, exists, oldScore)
+	return this.checkedScore(sum)
 }
 
-// ZRem 删除指定 key 的元素
-func (z *ZSet) ZRem(key string) bool {
-	z.lock.Lock()
-	defer z.lock.Unlock()
-	score, ok := z.dict[key]
+// locateForWrite 在修改存储前校验字典和跳表。持久化期间 writer 锁保证前驱不会变化。
+func (this *ZSet[T]) locateForWrite(key string, update *[zSkipListMaxLevel]*zNode[T]) (*zNode[T], int64, error) {
+	if int64(len(this.dict)) != this.zsl.length {
+		return nil, -1, ErrIndexMismatch
+	}
+	node, ok := this.dict[key]
 	if !ok {
-		return false
+		return nil, -1, nil
 	}
-
-	deleted := z.zsl.zslDelete(score, key)
-	delete(z.dict, key)
-
-	// 删除后一律重算守门员：与守门员同分的成员被删也会使榜内排名整体前移（或冗余成员顶位），
-	// 按分数比较会漏掉 compareScores==0 的情形，陈旧守门员会导致新成员误拒和 ZRank 误判
-	if deleted && z.maxSize > 0 {
-		z.updateGuard()
+	if node == nil || node.id != key {
+		return nil, -1, ErrIndexMismatch
 	}
-
-	return true
+	rank := this.zsl.locate(node, update)
+	if rank < 0 {
+		return nil, -1, ErrIndexMismatch
+	}
+	return node, rank, nil
 }
 
-// ZRemRangeByRank 删除排名在 [start, stop] 范围内的元素（0-based，支持负数索引）
-func (z *ZSet) ZRemRangeByRank(start, stop int64) int64 {
-	z.lock.Lock()
-	defer z.lock.Unlock()
-	l := z.zcard()
-
-	if start < 0 {
-		start += l
-		if start < 0 {
-			start = 0
+func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
+	score, err := this.checkedScore(score)
+	if err != nil {
+		return 0, err
+	}
+	this.beginWrite()
+	defer this.endWrite()
+	var update [zSkipListMaxLevel]*zNode[T]
+	node, oldRank, err := this.locateForWrite(key, &update)
+	if err != nil {
+		return 0, err
+	}
+	exists := node != nil
+	var old T
+	if exists {
+		old = node.score
+	}
+	if incr {
+		if !exists {
+			old, _, err = this.lookup(key)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if score == 0 && (exists || this.maxSize > 0) {
+			return old, nil
+		}
+		score, err = this.add(old, score)
+		if err != nil {
+			return 0, err
 		}
 	}
-	if stop < 0 {
-		stop += l
+	if exists && old == score {
+		return old, nil
 	}
-	if start > stop || start >= l {
-		return 0
-	}
-	if stop >= l {
-		stop = l - 1
+	admitted := exists || this.canEnter(score)
+	if !admitted && !this.full {
+		return 0, nil
 	}
 
-	removed := z.zsl.zslDeleteRangeByRank(start, stop, z.dict)
-
-	if removed > 0 && z.guard.valid {
-		z.updateGuard()
+	trim := !exists && this.capacity > 0 && this.zsl.length+1-this.capacity >= cleanupBufferSize
+	if trim {
+		// 新成员插入后，原守门员及其后的节点将被批量摘除。
+		if _, err := this.rangeKeys(this.capacity-1, this.zsl.length-1, false); err != nil {
+			return 0, err
+		}
 	}
-
-	return removed
+	if this.storage != nil {
+		if err := this.persist(key, score, old, oldRank); err != nil {
+			return 0, err
+		}
+	}
+	if !admitted {
+		return score, nil
+	}
+	if exists {
+		this.zsl.zslDeleteNode(node, &update)
+	}
+	this.dict[key] = this.zsl.zslInsert(score, key)
+	if trim {
+		this.zsl.zslDeleteRangeByRank(this.capacity, this.zsl.length-1, this.dict)
+	}
+	this.updateGuard()
+	return score, nil
 }
 
-// ZRemRangeByScore 删除分数在 [min, max] 范围内的元素
-func (z *ZSet) ZRemRangeByScore(min, max int64) int64 {
-	z.lock.Lock()
-	defer z.lock.Unlock()
-
-	if z.guard.valid {
-		if z.zsl.order < 0 {
-			if min < z.guard.score {
-				min = z.guard.score
-			}
-		} else {
-			if max > z.guard.score {
-				max = z.guard.score
-			}
+// ZRem 删除指定成员，包括仍在等待懒淘汰的成员。
+func (this *ZSet[T]) ZRem(key string) (bool, error) {
+	this.beginWrite()
+	defer this.endWrite()
+	var update [zSkipListMaxLevel]*zNode[T]
+	node, rank, err := this.locateForWrite(key, &update)
+	if err != nil {
+		return false, err
+	}
+	if node == nil {
+		if !this.full {
+			return false, nil
+		}
+		if _, ok, err := this.lookup(key); err != nil || !ok {
+			return false, err
 		}
 	}
-
-	removed := z.zsl.zslDeleteRangeByScore(min, max, z.dict)
-
-	if removed > 0 && z.guard.valid {
-		z.updateGuard()
+	if this.storage != nil && (this.full || this.capacity == 0 || rank < this.capacity) {
+		if err := this.removeKeys([]string{key}); err != nil {
+			return false, err
+		}
 	}
+	if node != nil {
+		this.zsl.zslDeleteNode(node, &update)
+		delete(this.dict, key)
+		this.updateGuard()
+	}
+	return true, nil
+}
 
-	return removed
+// ZRemRangeByRank 删除可见排名闭区间内的元素，支持负索引。
+func (this *ZSet[T]) ZRemRangeByRank(start, end int64) (int64, error) {
+	this.beginWrite()
+	defer this.endWrite()
+	return this.removeRange(this.rankRange(start, end))
+}
+
+// ZRemRangeByScore 删除可见成员中分数在闭区间内的元素。
+func (this *ZSet[T]) ZRemRangeByScore(min, max T) (int64, error) {
+	this.beginWrite()
+	defer this.endWrite()
+	return this.removeRange(this.scoreRange(min, max))
+}
+
+func (this *ZSet[T]) removeRange(start, end int64) (int64, error) {
+	if start > end {
+		return 0, nil
+	}
+	keys, err := this.rangeKeys(start, end, this.storage != nil)
+	if err != nil {
+		return 0, err
+	}
+	if this.storage != nil {
+		if err := this.removeKeys(keys); err != nil {
+			return 0, err
+		}
+	}
+	removed := this.zsl.zslDeleteRangeByRank(start, end, this.dict)
+	this.updateGuard()
+	return removed, nil
 }
 
 // ZRank 获取元素排名（0-based）和分数，不存在或未入榜返回 rank=-1
-func (z *ZSet) ZRank(key string) (rank int64, score int64) {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-	score, ok := z.dict[key]
-	if !ok {
+func (this *ZSet[T]) ZRank(key string) (rank int64, score T) {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	node := this.dict[key]
+	if node == nil || node.id != key {
 		return -1, 0
 	}
-
-	// 按真实排名截断而不是比较守门员分数：与守门员同分的冗余成员
-	// 按分数比较会漏进跳表查询，返回 >= maxSize 的排名，与 ZCard 矛盾
-	rank = z.zsl.zslRank(score, key)
-	if z.maxSize > 0 && rank >= int64(z.maxSize) {
+	rank = this.zsl.locate(node, nil)
+	if rank < 0 || (this.maxSize > 0 && rank >= this.maxSize) {
 		return -1, 0
 	}
-	return rank, score
+	return rank, node.score
 }
 
-// ZScore 获取元素分数，即使未入榜也能查到
-func (z *ZSet) ZScore(key string) (score int64, ok bool) {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-	score, ok = z.dict[key]
-	return score, ok
+// ZScore 查内存分数，包括候补和等待淘汰的成员，不访问存储。
+func (this *ZSet[T]) ZScore(key string) (score T, ok bool) {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	node := this.dict[key]
+	if node == nil || node.id != key {
+		return 0, false
+	}
+	return node.score, true
 }
 
 // ZElement 获取指定排名的元素
-func (z *ZSet) ZElement(rank int64) (key string, score int64) {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-	if rank < 0 || rank >= z.zcard() {
+func (this *ZSet[T]) ZElement(rank int64) (key string, score T) {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	if rank < 0 || rank >= this.zcard() {
 		return "", 0
 	}
-	n := z.zsl.zslElement(rank)
+	n := this.zsl.zslElement(rank)
 	if n == nil {
 		return "", 0
 	}
 	return n.id, n.score
 }
 
-// ZRange 按排名范围获取元素列表（0-based，支持负数索引）
-func (z *ZSet) ZRange(start, end int64) []ZNode {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-	l := z.zcard()
+// ZRange 按排名闭区间获取元素，支持负索引。
+func (this *ZSet[T]) ZRange(start, end int64) []ZNode[T] {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	return this.zsl.zslRange(this.rankRange(start, end))
+}
 
+func (this *ZSet[T]) rankRange(start, end int64) (int64, int64) {
+	n := this.zcard()
 	if start < 0 {
-		start += l
+		start += n
 		if start < 0 {
 			start = 0
 		}
 	}
 	if end < 0 {
-		end += l
+		end += n
 	}
-	if start > end || start >= l {
-		return nil
+	if end >= n {
+		end = n - 1
 	}
-	if end >= l {
-		end = l - 1
-	}
-
-	return z.zsl.zslRange(start, end)
+	return start, end
 }
 
-// ZRangeWithCallback 按排名范围遍历元素
-func (z *ZSet) ZRangeWithCallback(start, end int64, f func(int64, string)) {
-	nodes := z.ZRange(start, end)
-	for _, node := range nodes {
-		f(node.Score, node.Key)
+// ZRangeWithCallback 按排名遍历快照，回调可重入。
+func (this *ZSet[T]) ZRangeWithCallback(start, end int64, f func(T, string)) {
+	for _, n := range this.ZRange(start, end) {
+		f(n.Score, n.Key)
 	}
 }
 
-// ZRangeByScore 按分数范围获取元素列表
-func (z *ZSet) ZRangeByScore(min, max int64) []ZNode {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-
-	if z.guard.valid {
-		if z.zsl.order < 0 {
-			if min < z.guard.score {
-				min = z.guard.score
-			}
-		} else {
-			if max > z.guard.score {
-				max = z.guard.score
-			}
-		}
-	}
-
-	return z.zsl.zslRangeByScore(min, max)
+// ZRangeByScore 按分数闭区间获取元素。
+func (this *ZSet[T]) ZRangeByScore(min, max T) []ZNode[T] {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	return this.zsl.zslRange(this.scoreRange(min, max))
 }
 
-// ZRangeByScoreWithCallback 按分数范围遍历元素
-func (z *ZSet) ZRangeByScoreWithCallback(min, max int64, f func(int64, string)) {
-	nodes := z.ZRangeByScore(min, max)
-	for _, node := range nodes {
-		f(node.Score, node.Key)
+// ZRangeByScoreWithCallback 按分数遍历快照，回调可重入。
+func (this *ZSet[T]) ZRangeByScoreWithCallback(min, max T, f func(T, string)) {
+	for _, n := range this.ZRangeByScore(min, max) {
+		f(n.Score, n.Key)
 	}
 }
 
-// compareScores 比较两个分数的排名位置关系
-// 返回 1（score1 更优）、0（相等）、-1（score1 更差）
-func (z *ZSet) compareScores(score1, score2 int64) int {
-	if score1 == score2 {
-		return 0
+// scoreRange 按业务整数分定位区间，再按可见排名截断，防止计入或误删候补。
+func (this *ZSet[T]) scoreRange(min, max T) (int64, int64) {
+	// 与写入保持一致。保留正负无穷作为开放边界，整数类型不经过浮点转换。
+	if this.floating {
+		min = T(math.Trunc(float64(min)))
+		max = T(math.Trunc(float64(max)))
 	}
-	if z.zsl.order < 0 {
-		if score1 > score2 {
-			return 1
-		}
-		return -1
+	if !(min <= max) {
+		return 0, -1
 	}
-	if score1 < score2 {
-		return 1
+	start := this.zsl.zslFirstInRange(min, max)
+	if start < 0 || start >= this.zcard() {
+		return 0, -1
 	}
-	return -1
+	end := this.zsl.zslLastInRange(min, max)
+	if end >= this.zcard() {
+		end = this.zcard() - 1
+	}
+	return start, end
 }
 
-// ZCount 统计分数在 [min, max] 范围内的元素数量，O(log n)
-func (z *ZSet) ZCount(min, max int64) int64 {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-
-	if z.guard.valid {
-		if z.zsl.order < 0 {
-			if min < z.guard.score {
-				min = z.guard.score
-			}
-		} else {
-			if max > z.guard.score {
-				max = z.guard.score
-			}
-		}
-	}
-
-	return z.zsl.zslCount(min, max)
+// ZCount 统计分数闭区间内的可见成员数。
+func (this *ZSet[T]) ZCount(min, max T) int64 {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	start, end := this.scoreRange(min, max)
+	return end - start + 1
 }
 
-// ZCard 返回排行榜有效元素个数
-func (z *ZSet) ZCard() int64 {
-	z.lock.RLock()
-	defer z.lock.RUnlock()
-	return z.zcard()
+// ZCard 返回可见成员数。
+func (this *ZSet[T]) ZCard() int64 {
+	this.lock.RLock()
+	defer this.lock.RUnlock()
+	return this.zcard()
 }
 
-// zcard 内部无锁版本
-func (z *ZSet) zcard() int64 {
-	if z.maxSize > 0 && z.zsl.length > int64(z.maxSize) {
-		return int64(z.maxSize)
+func (this *ZSet[T]) zcard() int64 {
+	if this.maxSize > 0 && this.zsl.length > this.maxSize {
+		return this.maxSize
 	}
-	return z.zsl.length
-}
-
-// updateGuard 更新守门员，同时同步原子副本供 CanEnter 无锁预检使用
-func (z *ZSet) updateGuard() {
-	if z.maxSize <= 0 || z.zsl.length < int64(z.maxSize) {
-		z.guard.valid = false
-		z.guardValid.Store(0)
-		return
-	}
-
-	n := z.zsl.zslElement(int64(z.maxSize) - 1)
-	if n == nil {
-		z.guard.valid = false
-		z.guardValid.Store(0)
-		return
-	}
-
-	z.guard.score = n.score
-	z.guard.key = n.id
-	z.guard.valid = true
-
-	// 同步到原子字段，供 CanEnter 无锁读取
-	z.guardScore.Store(n.score)
-	z.guardValid.Store(1)
-}
-
-// tryTrimExcess 懒淘汰：当 dict 超出 maxSize + 阈值时批量清理跳表末尾
-func (z *ZSet) tryTrimExcess() {
-	if z.maxSize <= 0 {
-		return
-	}
-
-	currentSize := int64(len(z.dict))
-	maxSize := int64(z.maxSize)
-
-	if currentSize-maxSize < cleanupBufferSize {
-		return
-	}
-
-	if z.zsl.length > int64(z.maxSize) {
-		z.zsl.zslDeleteRangeByRank(int64(z.maxSize), z.zsl.length-1, z.dict)
-	}
+	return this.zsl.length
 }

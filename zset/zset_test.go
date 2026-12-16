@@ -7,22 +7,31 @@ import (
 	"time"
 )
 
+func newTestSet(t testing.TB, opts ...Option) *ZSet[int64] {
+	t.Helper()
+	z, err := New[int64](opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return z
+}
+
 // ==================== 功能测试 ====================
 
 // 测试基本 ZAdd 功能
 func TestZAdd(t *testing.T) {
 	t.Log("\n========== 基本 ZAdd 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 测试添加新元素
-	score1 := s.ZAdd(100, "user1")
+	score1, _ := s.ZAdd(100, "user1")
 	if score1 != 100 {
 		t.Errorf("ZAdd 失败，期望分数 100，实际分数 %d", score1)
 	}
 
 	// 测试更新已有元素的分数
-	score2 := s.ZAdd(200, "user1")
+	score2, _ := s.ZAdd(200, "user1")
 	if score2 != 200 {
 		t.Errorf("ZAdd 更新失败，期望分数 200，实际分数 %d", score2)
 	}
@@ -44,7 +53,7 @@ func TestZAdd(t *testing.T) {
 func TestZRem(t *testing.T) {
 	t.Log("\n========== ZRem 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -52,13 +61,13 @@ func TestZRem(t *testing.T) {
 	s.ZAdd(300, "user3")
 
 	// 测试删除不存在的元素
-	removed1 := s.ZRem("user4")
+	removed1, _ := s.ZRem("user4")
 	if removed1 {
 		t.Error("ZRem 失败，删除不存在的元素应该返回 false")
 	}
 
 	// 测试删除存在的元素
-	removed2 := s.ZRem("user2")
+	removed2, _ := s.ZRem("user2")
 	if !removed2 {
 		t.Error("ZRem 失败，删除存在的元素应该返回 true")
 	}
@@ -76,7 +85,7 @@ func TestZRem(t *testing.T) {
 func TestZRank(t *testing.T) {
 	t.Log("\n========== ZRank 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -111,7 +120,7 @@ func TestZRank(t *testing.T) {
 func TestZScore(t *testing.T) {
 	t.Log("\n========== ZScore 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -140,7 +149,7 @@ func TestZScore(t *testing.T) {
 func TestZElement(t *testing.T) {
 	t.Log("\n========== ZElement 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -175,7 +184,7 @@ func TestZElement(t *testing.T) {
 func TestZRange(t *testing.T) {
 	t.Log("\n========== ZRange 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -203,7 +212,7 @@ func TestZRange(t *testing.T) {
 func TestZRangeByScore(t *testing.T) {
 	t.Log("\n========== ZRangeByScore 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -231,7 +240,7 @@ func TestZRangeByScore(t *testing.T) {
 func TestZRemRangeByRank(t *testing.T) {
 	t.Log("\n========== ZRemRangeByRank 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -241,7 +250,7 @@ func TestZRemRangeByRank(t *testing.T) {
 	s.ZAdd(500, "user5")
 
 	// 测试删除排名范围内的元素
-	removed := s.ZRemRangeByRank(1, 3)
+	removed, _ := s.ZRemRangeByRank(1, 3)
 	if removed != 3 {
 		t.Errorf("ZRemRangeByRank 失败，期望删除 3 个元素，实际删除 %d 个元素", removed)
 	}
@@ -272,7 +281,7 @@ func TestZRemRangeByRank(t *testing.T) {
 func TestZRemRangeByScore(t *testing.T) {
 	t.Log("\n========== ZRemRangeByScore 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -282,7 +291,7 @@ func TestZRemRangeByScore(t *testing.T) {
 	s.ZAdd(500, "user5")
 
 	// 测试删除分数范围内的元素
-	removed := s.ZRemRangeByScore(200, 400)
+	removed, _ := s.ZRemRangeByScore(200, 400)
 	if removed != 3 {
 		t.Errorf("ZRemRangeByScore 失败，期望删除 3 个元素，实际删除 %d 个元素", removed)
 	}
@@ -313,7 +322,7 @@ func TestZRemRangeByScore(t *testing.T) {
 func TestZCount(t *testing.T) {
 	t.Log("\n========== ZCount 测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -345,25 +354,25 @@ func TestZCount(t *testing.T) {
 func TestZIncr(t *testing.T) {
 	t.Log("\n========== ZIncr 测试 ==========")
 
-	s := New()
+	s := newIncrSet(t)
 
 	// 添加元素
 	s.ZAdd(100, "user1")
 
 	// 测试增加分数
-	newScore := s.ZIncr(50, "user1")
+	newScore, _ := s.ZIncr(50, "user1")
 	if newScore != 150 {
 		t.Errorf("ZIncr 失败，期望分数 150，实际分数 %d", newScore)
 	}
 
 	// 测试减少分数
-	newScore = s.ZIncr(-30, "user1")
+	newScore, _ = s.ZIncr(-30, "user1")
 	if newScore != 120 {
 		t.Errorf("ZIncr 失败，期望分数 120，实际分数 %d", newScore)
 	}
 
 	// 测试对不存在的元素增加分数
-	newScore = s.ZIncr(100, "user2")
+	newScore, _ = s.ZIncr(100, "user2")
 	if newScore != 100 {
 		t.Errorf("ZIncr 失败，期望分数 100，实际分数 %d", newScore)
 	}
@@ -376,7 +385,7 @@ func TestSameScoreFIFO(t *testing.T) {
 	t.Log("\n========== 同分FIFO测试 ==========")
 
 	// 降序模式
-	s := New(-1)
+	s := newTestSet(t, WithOrder(-1))
 	s.ZAdd(100, "first")
 	s.ZAdd(100, "second")
 	s.ZAdd(100, "third")
@@ -407,7 +416,7 @@ func TestSameScoreFIFO(t *testing.T) {
 	}
 
 	// 升序模式
-	s2 := New(1)
+	s2 := newTestSet(t, WithOrder(1))
 	s2.ZAdd(50, "alpha")
 	s2.ZAdd(50, "beta")
 	s2.ZAdd(50, "gamma")
@@ -426,25 +435,25 @@ func TestSameScoreFIFO(t *testing.T) {
 func TestGuardSameScoreReject(t *testing.T) {
 	t.Log("\n========== 守门员同分拒绝测试 ==========")
 
-	s := NewWithMaxSize(3)
+	s := newTestSet(t, WithMaxSize(3), WithReserveSize(0))
 	s.ZAdd(300, "a")
 	s.ZAdd(200, "b")
 	s.ZAdd(100, "c") // 守门员：100, "c"
 
 	// 新成员分数等于守门员，应被拒绝（先到者优先）
-	result := s.ZAdd(100, "d")
+	result, _ := s.ZAdd(100, "d")
 	if result != 0 {
 		t.Errorf("期望同分新成员被拒绝(返回0)，实际返回 %d", result)
 	}
 
 	// 新成员分数低于守门员，应被拒绝
-	result = s.ZAdd(50, "e")
+	result, _ = s.ZAdd(50, "e")
 	if result != 0 {
 		t.Errorf("期望低分新成员被拒绝(返回0)，实际返回 %d", result)
 	}
 
 	// 新成员分数高于守门员，应被接受
-	result = s.ZAdd(150, "f")
+	result, _ = s.ZAdd(150, "f")
 	if result != 150 {
 		t.Errorf("期望高分新成员被接受(返回150)，实际返回 %d", result)
 	}
@@ -456,7 +465,7 @@ func TestGuardSameScoreReject(t *testing.T) {
 func TestZSetDescending(t *testing.T) {
 	t.Log("\n========== 倒序排列测试 ==========")
 
-	s := New(-1) // -1 表示倒序
+	s := newTestSet(t, WithOrder(-1)) // -1 表示倒序
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -483,7 +492,7 @@ func TestZSetDescending(t *testing.T) {
 func TestZSetAscending(t *testing.T) {
 	t.Log("\n========== 正序排列测试 ==========")
 
-	s := New(1) // 1 表示正序
+	s := newTestSet(t, WithOrder(1)) // 1 表示正序
 
 	// 添加元素
 	s.ZAdd(100, "user1")
@@ -511,7 +520,7 @@ func TestZSetMaxSize(t *testing.T) {
 	t.Log("\n========== MAXSIZE 测试 ==========")
 
 	// 创建带人数限制的 ZSet
-	s := NewWithMaxSize(3)
+	s := newTestSet(t, WithMaxSize(3), WithReserveSize(0))
 
 	// 添加超过限制的元素
 	s.ZAdd(100, "user1")
@@ -555,23 +564,17 @@ func TestTrimExcess(t *testing.T) {
 	t.Log("\n========== 裁剪冗余测试 ==========")
 
 	// 创建带人数限制的 ZSet
-	s := NewWithMaxSize(5)
+	s := newTestSet(t, WithMaxSize(5))
 
-	// 添加超过限制的元素
-	for i := range 20 {
-		s.ZAdd(int64(20-i), fmt.Sprintf("user%d", i))
+	// 每次提高分数，确保新成员都能通过守门员检查。
+	for i := 0; i < 5+10+cleanupBufferSize; i++ {
+		if _, err := s.ZAdd(int64(i), fmt.Sprintf("user%d", i)); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	// 手动触发裁剪
-	s.tryTrimExcess()
-
-	// 验证元素数量
-	cardinality := s.ZCard()
-	if cardinality > 5 {
-		t.Errorf("tryTrimExcess 失败，期望数量 <= 5，实际数量 %d", cardinality)
+	if s.ZCard() != 5 || len(s.dict) != 15 || s.zsl.length != 15 {
+		t.Fatalf("裁剪后数量不符: card=%d dict=%d length=%d", s.ZCard(), len(s.dict), s.zsl.length)
 	}
-
-	t.Log("裁剪后测试完成")
 }
 
 // ==================== 线程安全测试 ====================
@@ -580,7 +583,7 @@ func TestTrimExcess(t *testing.T) {
 func TestZSetThreadSafe(t *testing.T) {
 	t.Log("\n========== ZSet 线程安全测试 ==========")
 
-	s := New()
+	s := newTestSet(t)
 
 	const goroutines = 100
 	const operations = 1000
@@ -615,7 +618,7 @@ func TestZSetThreadSafe(t *testing.T) {
 func TestZSetWithMaxSizeThreadSafe(t *testing.T) {
 	t.Log("\n========== ZSet 带 MAXSIZE 线程安全测试 ==========")
 
-	s := NewWithMaxSize(1000)
+	s := newTestSet(t, WithMaxSize(1000))
 
 	const goroutines = 100
 	const operations = 1000
@@ -645,13 +648,13 @@ func TestZSetWithMaxSizeThreadSafe(t *testing.T) {
 
 // 测试满员时榜内成员降分后守门员必须重算,否则CanEnter出现假阴性、ZRank误返回-1
 func TestGuardUpdateOnMemberScoreDrop(t *testing.T) {
-	s := NewWithMaxSize(3)
+	s := newTestSet(t, WithMaxSize(3), WithReserveSize(0))
 	s.ZAdd(10, "A")
 	s.ZAdd(8, "B")
 	s.ZAdd(5, "C")
 
 	// B从8降到3,实际守门员应从C(5)变为B(3)
-	if r := s.ZAdd(3, "B"); r != 3 {
+	if r, _ := s.ZAdd(3, "B"); r != 3 {
 		t.Fatalf("ZAdd 降分失败，期望 3，实际 %d", r)
 	}
 
@@ -664,7 +667,7 @@ func TestGuardUpdateOnMemberScoreDrop(t *testing.T) {
 	if !s.CanEnter(4) {
 		t.Error("CanEnter 假阴性：4 应优于守门员 3")
 	}
-	if r := s.ZAdd(4, "F"); r != 4 {
+	if r, _ := s.ZAdd(4, "F"); r != 4 {
 		t.Errorf("ZAdd 被陈旧守门员拦截，期望 4，实际 %d", r)
 	}
 
@@ -680,21 +683,21 @@ func TestGuardUpdateOnMemberScoreDrop(t *testing.T) {
 // 回归：删除与守门员同分的榜内成员后必须重算守门员。
 // 漏重算时守门员陈旧，导致新成员被误拒（丢写入）、CanEnter 假阴性。
 func TestZRemSameScoreTieUpdatesGuard(t *testing.T) {
-	s := NewWithMaxSize(3, 1) // 升序
+	s := newTestSet(t, WithMaxSize(3), WithReserveSize(0), WithOrder(1)) // 升序
 	s.ZAdd(20, "A")
 	s.ZAdd(20, "B")
 	s.ZAdd(30, "C") // 满员 A20 B20 C30，守门员 C30
 	s.ZAdd(10, "E") // 入榜 → E10 A20 B20 C30(冗余)，守门员 B20
 
 	// A 与守门员 B20 同分，删除后冗余成员 C30 顶位，真实守门员应为 C30
-	if !s.ZRem("A") {
+	if ok, err := s.ZRem("A"); err != nil || !ok {
 		t.Fatal("ZRem(A) 失败")
 	}
 
 	if !s.CanEnter(25) {
 		t.Error("CanEnter 假阴性：真实守门员 C30，25 应可入榜")
 	}
-	if r := s.ZAdd(25, "F"); r != 25 {
+	if r, _ := s.ZAdd(25, "F"); r != 25 {
 		t.Errorf("ZAdd 被陈旧守门员拦截，期望 25，实际 %d", r)
 	}
 }
@@ -702,7 +705,7 @@ func TestZRemSameScoreTieUpdatesGuard(t *testing.T) {
 // 回归：与守门员同分的冗余成员 ZRank 必须返回 -1，
 // 泄漏真实排名会造成与 ZCard 的矛盾（rank >= maxSize）
 func TestZRankGuardTieBoundary(t *testing.T) {
-	s := NewWithMaxSize(3)
+	s := newTestSet(t, WithMaxSize(3), WithReserveSize(0))
 	s.ZAdd(100, "A")
 	s.ZAdd(90, "B")
 	s.ZAdd(90, "C") // 满员，守门员 C90
@@ -719,8 +722,8 @@ func TestZRankGuardTieBoundary(t *testing.T) {
 
 // ZIncr(0) 对不存在的 key：无守门员时创建 0 分成员，有守门员时不创建
 func TestZIncrZeroRebuild(t *testing.T) {
-	s := New()
-	if r := s.ZIncr(0, "new"); r != 0 {
+	s := newIncrSet(t)
+	if r, _ := s.ZIncr(0, "new"); r != 0 {
 		t.Errorf("期望返回 0，实际 %d", r)
 	}
 	if score, ok := s.ZScore("new"); !ok || score != 0 {
@@ -730,15 +733,15 @@ func TestZIncrZeroRebuild(t *testing.T) {
 		t.Errorf("无守门员时成员数期望 1，实际 %d", n)
 	}
 	// 已存在成员仍是纯读
-	if r := s.ZIncr(0, "new"); r != 0 {
+	if r, _ := s.ZIncr(0, "new"); r != 0 {
 		t.Errorf("已存在成员 ZIncr(0) 期望返回当前分 0，实际 %d", r)
 	}
 
-	g := NewWithMaxSize(3)
+	g := newIncrSet(t, WithMaxSize(3), WithReserveSize(0))
 	g.ZAdd(10, "a")
 	g.ZAdd(20, "b")
 	g.ZAdd(30, "c")
-	if r := g.ZIncr(0, "new"); r != 0 {
+	if r, _ := g.ZIncr(0, "new"); r != 0 {
 		t.Errorf("期望返回 0，实际 %d", r)
 	}
 	if _, ok := g.ZScore("new"); ok {

@@ -17,7 +17,7 @@ func TestZAddPerformance(t *testing.T) {
 
 	// 测试ZSet
 	t.Run("ZSet", func(t *testing.T) {
-		set := New()
+		set := newTestSet(t)
 		start := time.Now()
 		var wg sync.WaitGroup
 		wg.Add(concurrency)
@@ -47,7 +47,7 @@ func TestZAddWithMaxSize(t *testing.T) {
 
 	// 测试ZSet
 	t.Run("ZSet - 带守门员", func(t *testing.T) {
-		set := NewWithMaxSize(maxSize)
+		set := newTestSet(t, WithMaxSize(maxSize))
 		start := time.Now()
 		endTime := start.Add(testDuration)
 		var wg sync.WaitGroup
@@ -86,7 +86,7 @@ func TestZAddWithIncreasingScore(t *testing.T) {
 	// 测试ZSet
 	t.Run("ZSet - 分数递增", func(t *testing.T) {
 		// 创建倒序排列的ZSet（默认就是倒序）
-		set := NewWithMaxSize(maxSize)
+		set := newTestSet(t, WithMaxSize(maxSize))
 
 		// 初始化元素
 		for i := range totalElements {
