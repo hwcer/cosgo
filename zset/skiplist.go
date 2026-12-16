@@ -46,10 +46,6 @@ import (
 // zSkipListMaxLevel 跳表最大层数，32 层可支撑约 42 亿个元素
 const zSkipListMaxLevel = 32
 
-// zNodeInlineLevel 节点内联层数
-// 层数 <= 此值的节点通过 combo 结构体实现单次堆分配（覆盖 99.6% 的节点）
-const zNodeInlineLevel = 4
-
 // zLevel 跳表节点在某一层的索引信息
 type zLevel[T Number] struct {
 	forward *zNode[T] // 同层下一个节点的指针
@@ -65,11 +61,10 @@ type zNode[T Number] struct {
 	level    []zLevel[T] // 各层索引（值类型切片），level[0] 是最底层
 }
 
-// zNodeCombo 将 zNode[T] 和前 zNodeInlineLevel 层的 zLevel[T] 打包在一起
-// 使得绝大多数节点（层数 ≤ 4）只需一次堆分配
-type zNodeCombo[T Number] struct {
+// zNodeCombo 将节点和固定长度的层数组放在同一块内存中。
+type zNodeCombo[T Number, Levels any] struct {
 	node   zNode[T]
-	levels [zNodeInlineLevel]zLevel[T]
+	levels Levels
 }
 
 // skipList 跳表
@@ -84,22 +79,28 @@ type skipList[T Number] struct {
 	rng          *rand.Rand // 私有随机源，避免全局 rand 争用
 }
 
-// zslCreateNode 创建一个指定层数的跳表节点
-// 层数 ≤ zNodeInlineLevel 时使用 combo 结构体，单次堆分配
-// 层数 > zNodeInlineLevel 时回退到 zNode[T] + make([]zLevel[T])，两次堆分配
+// zslCreateNode 约 94% 的节点只有一两层，按层数内联，避免统一预留四层。
 func zslCreateNode[T Number](level int16, score T, id string) *zNode[T] {
-	if level <= zNodeInlineLevel {
-		c := new(zNodeCombo[T])
-		c.node.score = score
-		c.node.id = id
-		c.node.level = c.levels[:level]
-		return &c.node
+	var node *zNode[T]
+	switch level {
+	case 1:
+		c := new(zNodeCombo[T, [1]zLevel[T]])
+		node = &c.node
+		node.level = c.levels[:]
+	case 2:
+		c := new(zNodeCombo[T, [2]zLevel[T]])
+		node = &c.node
+		node.level = c.levels[:]
+	case 3, 4:
+		c := new(zNodeCombo[T, [4]zLevel[T]])
+		node = &c.node
+		node.level = c.levels[:level]
+	default:
+		node = &zNode[T]{level: make([]zLevel[T], level)}
 	}
-	return &zNode[T]{
-		score: score,
-		id:    id,
-		level: make([]zLevel[T], level),
-	}
+	node.score = score
+	node.id = id
+	return node
 }
 
 // zslCreate 创建并初始化一个空跳表
@@ -112,9 +113,7 @@ func zslCreate[T Number](order int8) *skipList[T] {
 		header: zslCreateNode[T](zSkipListMaxLevel, 0, ""),
 		rng:    rand.New(rand.NewSource(rand.Int63())),
 	}
-	for i := range this.header.level {
-		this.header.level[i].span = 1
-	}
+	// 各层末端没有后继时，span 表示到表尾还剩多少个节点，空表为 0。
 	this.order = order
 	return this
 }
@@ -190,6 +189,13 @@ func (this *skipList[T]) nextSequence() uint64 {
 
 // zslInsert 新节点的序号必然最大，直接跳过同分组即可插到组尾。
 func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
+	node := zslCreateNode(this.randomLevel(), score, id)
+	this.link(node)
+	return node
+}
+
+// link 新增和改分重排共用。摘下的节点沿用原层数，各层指针和跨度全部重写。
+func (this *skipList[T]) link(node *zNode[T]) {
 	var update [zSkipListMaxLevel]*zNode[T]
 	var rank [zSkipListMaxLevel]int64
 
@@ -201,14 +207,14 @@ func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
 			rank[i] = rank[i+1]
 		}
 		for x.level[i].forward != nil &&
-			this.precedesOrEqualScore(x.level[i].forward.score, score) {
+			this.precedesOrEqualScore(x.level[i].forward.score, node.score) {
 			rank[i] += x.level[i].span
 			x = x.level[i].forward
 		}
 		update[i] = x
 	}
 
-	level := this.randomLevel()
+	level := int16(len(node.level))
 	if level > this.level {
 		for i := this.level; i < level; i++ {
 			rank[i] = 0
@@ -218,7 +224,7 @@ func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
 		this.level = level
 	}
 
-	x = zslCreateNode(level, score, id)
+	x = node
 	x.sequence = this.nextSequence()
 	for i := int16(0); i < level; i++ {
 		x.level[i].forward = update[i].level[i].forward
@@ -242,7 +248,6 @@ func (this *skipList[T]) zslInsert(score T, id string) *zNode[T] {
 	}
 
 	this.length++
-	return x
 }
 
 // zslDeleteNode 从跳表中摘除节点 x，接收数组指针以保持栈分配
@@ -266,8 +271,38 @@ func (this *skipList[T]) zslDeleteNode(x *zNode[T], update *[zSkipListMaxLevel]*
 	this.length--
 }
 
-// locate 按整数分和序号逐层定位，用节点指针确认身份。同分组也能在高层跳转。
-// 返回从 0 开始的排名。写入时收集各层前驱，持久化成功后再摘除原节点。
+// linked 核对第 0 层前驱，拒绝字典中已摘除或同键的其他节点。
+func (this *skipList[T]) linked(node *zNode[T]) bool {
+	if len(node.level) == 0 {
+		return false
+	}
+	prev := node.backward
+	if prev == nil {
+		prev = this.header
+	}
+	return len(prev.level) > 0 && prev.level[0].forward == node
+}
+
+// rankFromNode 从节点出发，每次取最高层的跨度。最后一跳直接计入到表尾的剩余距离。
+// 使用完整长度计算从 0 开始的排名，候补和暂留成员由调用方过滤。
+func (this *skipList[T]) rankFromNode(node *zNode[T]) int64 {
+	rank := this.length - 1
+	for node != nil {
+		edge := node.level[len(node.level)-1]
+		rank -= edge.span
+		node = edge.forward
+	}
+	return rank
+}
+
+// canStay 改分后必须排在所有同分成员之后。前驱可以同分，后继只能严格落后。
+func (this *skipList[T]) canStay(node *zNode[T], score T) bool {
+	prev, next := node.backward, node.level[0].forward
+	return (prev == nil || this.precedesOrEqualScore(prev.score, score)) &&
+		(next == nil || this.precedesScore(score, next.score))
+}
+
+// locate 按整数分和序号逐层定位，收集摘除节点所需的各层前驱。
 func (this *skipList[T]) locate(target *zNode[T], update *[zSkipListMaxLevel]*zNode[T]) int64 {
 	var rank int64
 	score := this.integerPart(target.score)
@@ -275,9 +310,6 @@ func (this *skipList[T]) locate(target *zNode[T], update *[zSkipListMaxLevel]*zN
 	for i := this.level - 1; i >= 0; i-- {
 		for next := x.level[i].forward; next != nil; next = x.level[i].forward {
 			if next == target {
-				if update == nil {
-					return rank + x.level[i].span - 1
-				}
 				break // 写操作继续下探，补齐低层前驱
 			}
 			part := this.integerPart(next.score)
@@ -291,9 +323,7 @@ func (this *skipList[T]) locate(target *zNode[T], update *[zSkipListMaxLevel]*zN
 			rank += x.level[i].span
 			x = next
 		}
-		if update != nil {
-			update[i] = x
-		}
+		update[i] = x
 	}
 	if x.level[0].forward != target {
 		return -1

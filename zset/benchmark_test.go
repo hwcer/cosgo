@@ -403,6 +403,37 @@ func BenchmarkZRankSameScore(b *testing.B) {
 	}
 }
 
+// 同一批成员在两个分值间交替，分别测名次不变和跨越半张榜的更新成本。
+func BenchmarkZAddExisting(b *testing.B) {
+	const count = 100000
+	for _, delta := range []int64{1, count + 1} {
+		b.Run(fmt.Sprintf("delta=%d", delta), func(b *testing.B) {
+			z := newTestSet(b)
+			z.zsl.rng.Seed(638)
+			keys := make([]string, count)
+			order := rand.New(rand.NewSource(42)).Perm(count)
+			for _, i := range order {
+				keys[i] = fmt.Sprintf("user_%d", i)
+				if _, err := z.ZAdd(int64(i)*2, keys[i]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				idx := order[i%count]
+				score := int64(idx) * 2
+				if (i/count)%2 == 0 {
+					score += delta
+				}
+				if _, err := z.ZAdd(score, keys[idx]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkZScore(b *testing.B) {
 	set := newTestSet(b, WithMaxSize(benchMaxSize))
 	for i := range 10000 {

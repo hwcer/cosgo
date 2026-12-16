@@ -230,6 +230,104 @@ func TestSequenceRebuiltOnLoad(t *testing.T) {
 	}
 }
 
+func TestNodeLevelStorage(t *testing.T) {
+	list := zslCreate[int64](-1)
+	for _, level := range []int16{1, 2, 3, 4, 5, zSkipListMaxLevel} {
+		node := zslCreateNode(level, int64(level), strconv.Itoa(int(level)))
+		want := int(level)
+		if level == 3 {
+			want = 4
+		}
+		if len(node.level) != int(level) || cap(node.level) != want {
+			t.Fatal(level, len(node.level), cap(node.level))
+		}
+		list.link(node)
+	}
+	// 逐层摘除最高节点，核对降层后剩余节点到表尾的跨度。
+	for list.length > 0 {
+		first := list.header.level[0].forward
+		var update [zSkipListMaxLevel]*zNode[int64]
+		if list.rankFromNode(first) != 0 || list.locate(first, &update) != 0 {
+			t.Fatal(first.id)
+		}
+		list.zslDeleteNode(first, &update)
+	}
+}
+
+func TestUpdateReusesNodeAndKeepsFIFO(t *testing.T) {
+	for _, order := range []int8{-1, 1} {
+		z := newTestSet(t, WithOrder(order))
+		step := int64(order)
+		add := func(key string, score int64) {
+			t.Helper()
+			if got, err := z.ZAdd(score, key); err != nil || got != score {
+				t.Fatal(key, score, got, err)
+			}
+		}
+		add("a", -10*step)
+		add("b", 0)
+		add("c", 10*step)
+		add("d", 10*step)
+		b := z.dict["b"]
+		seq := b.sequence
+		add("b", step)
+		if z.dict["b"] != b || b.sequence <= seq || b.backward != z.dict["a"] || b.level[0].forward != z.dict["c"] {
+			t.Fatal("原地改分应保留节点和相邻关系，分配新序号")
+		}
+		// 与前驱同分可以原地更新，与后继同分必须移动到组尾。
+		add("b", -10*step)
+		if r, _ := z.ZRank("b"); r != 1 || b.sequence <= z.dict["a"].sequence {
+			t.Fatal(order, r)
+		}
+		add("b", 10*step)
+		add("b", 10*step)
+		if z.dict["b"] != b || b != z.zsl.tail || b.backward != z.dict["d"] {
+			t.Fatal("跨名次改分后应复用节点并排在旧同分成员之后")
+		}
+		add("b", -20*step)
+		for i, key := range []string{"b", "a", "c", "d"} {
+			if r, _ := z.ZRank(key); r != int64(i) {
+				t.Fatal(order, key, r)
+			}
+		}
+		if ok, err := z.ZRem("b"); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		z.dict["b"] = b // 刻意恢复已摘除的指针，旧后继仍在榜内。
+		if r, _ := z.ZRank("b"); r != -1 {
+			t.Fatal("不应返回已摘除节点的排名", r)
+		}
+	}
+}
+
+func TestGuardSnapshotAfterUpdate(t *testing.T) {
+	store := mapStorage[int64]{"a": 30, "b": 20}
+	z := newTestSet(t, WithMaxSize(2), WithReserveSize(0), WithStorage(store))
+	before := z.guard.Load()
+	if _, err := z.ZAdd(19, "b"); err != nil || store["b"] != 19 || *before != 20 || !z.CanEnter(20) || z.CanEnter(19) {
+		t.Fatal("原地修改门槛不能改写已发布的快照", err)
+	}
+	if _, err := z.ZAdd(40, "c"); err != nil {
+		t.Fatal(err)
+	}
+	// 暂留成员原地改分不应写回部分存储，回到榜内后再恢复。
+	if _, err := z.ZAdd(25, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store["b"]; ok || z.CanEnter(30) {
+		t.Fatal(store)
+	}
+	if _, err := z.ZAdd(35, "b"); err != nil || store["b"] != 35 || len(store) != 2 || z.CanEnter(35) || !z.CanEnter(36) {
+		t.Fatal(store, err)
+	}
+	if ok, err := z.ZRem("c"); !ok || err != nil || store["a"] != 30 || z.CanEnter(30) || !z.CanEnter(31) {
+		t.Fatal("递补后表尾应重新成为守门员", store, err)
+	}
+	if _, err := z.ZAdd(36, "a"); err != nil || store["a"] != 36 || store["b"] != 35 || z.CanEnter(35) || !z.CanEnter(36) {
+		t.Fatal("满榜且无暂留成员时，跨名次改分仍需写回存储", store, err)
+	}
+}
+
 func TestSequenceOverflowPreservesOrder(t *testing.T) {
 	for _, order := range []int8{-1, 1} {
 		z := newTestSet(t, WithOrder(order))
@@ -620,7 +718,7 @@ func TestLocateIntegerBoundary(t *testing.T) {
 			for i, node := range nodes {
 				var update [zSkipListMaxLevel]*zNode[float64]
 				want := int64(i + 1)
-				if list.locate(node, nil) != want || list.locate(node, &update) != want {
+				if list.rankFromNode(node) != want || list.locate(node, &update) != want {
 					t.Fatalf("order=%d base=%g key=%s", order, base, node.id)
 				}
 				for level := range node.level {

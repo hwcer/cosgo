@@ -49,46 +49,33 @@ func (this *ZSet[T]) restore(key string, score T) error {
 	return nil
 }
 
-// 持久化模式串行化写操作，存储 I/O 期间允许读者访问上一次已提交的内存状态。
-func (this *ZSet[T]) beginWrite() {
-	if this.storage != nil {
-		this.writer.Lock()
-	}
-	this.lock.Lock()
-}
-
-func (this *ZSet[T]) endWrite() {
-	this.lock.Unlock()
-	if this.storage != nil {
-		this.writer.Unlock()
-	}
-}
-
 // 普通存储只保留榜内及候补。懒淘汰仅延迟清理内存，避免重启时遗漏待删除的键。
-func (this *ZSet[T]) persist(key string, score, old T, oldRank int64) error {
-	this.lock.Unlock()
-	defer this.lock.Lock()
-	if this.full || this.guard.Load() == nil {
+func (this *ZSet[T]) persist(key string, score T, node *zNode[T], oldRank int64) error {
+	if this.full || this.guard.Load() == nil || (node != nil && this.zsl.length == this.capacity) {
 		return this.storage.Set(key, score)
 	}
 	// 暂留内存的成员可能在删除其他成员时递补，改分时就要确保可持久化。
-	if oldRank >= 0 && this.zsl.length > this.capacity {
+	if node != nil {
+		// 原地改分没有收集各层前驱。只有存在暂留成员时才需要补查旧名次。
+		if oldRank < 0 {
+			oldRank = this.zsl.rankFromNode(node)
+		}
 		if validator, ok := this.storage.(interface{ ValidateScore(T) error }); ok {
 			if err := validator.ValidateScore(score); err != nil {
 				return fmt.Errorf("zset: member %q: %w", key, err)
 			}
 		}
 	}
-	if oldRank < 0 || oldRank >= this.capacity {
+	if node == nil || oldRank >= this.capacity {
 		// 从候补范围外进入，替换原守门员。
 		if !this.canEnter(score) {
 			return nil
 		}
-		last := this.zsl.zslElement(this.capacity - 1)
+		last := this.guardNode()
 		return this.batch.SetAndDelete([]Entry[T]{{Key: key, Score: score}}, last.id)
 	}
 	// 已缓存成员降分，与首位待淘汰成员同分时，由更早到达该分数的成员递补。
-	if this.zsl.length > this.capacity && this.zsl.precedesScore(old, score) {
+	if this.zsl.precedesScore(node.score, score) {
 		next := this.zsl.zslElement(this.capacity)
 		if !this.zsl.precedesScore(score, next.score) {
 			return this.batch.SetAndDelete([]Entry[T]{{Key: next.id, Score: next.score}}, key)
@@ -98,8 +85,6 @@ func (this *ZSet[T]) persist(key string, score, old T, oldRank int64) error {
 }
 
 func (this *ZSet[T]) removeKeys(keys []string) error {
-	this.lock.Unlock()
-	defer this.lock.Lock()
 	if this.full || this.capacity == 0 || this.zsl.length <= this.capacity {
 		return this.storage.Delete(keys...)
 	}
@@ -111,8 +96,6 @@ func (this *ZSet[T]) removeKeys(keys []string) error {
 }
 
 func (this *ZSet[T]) lookup(key string) (T, bool, error) {
-	this.lock.Unlock()
-	defer this.lock.Lock()
 	score, ok, err := this.storage.Get(key)
 	if err != nil || !ok {
 		return 0, false, err

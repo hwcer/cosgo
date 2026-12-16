@@ -25,9 +25,9 @@ type ZSet[T Number] struct {
 	zsl      *skipList[T]
 	maxSize  int64             // 对外可见人数
 	capacity int64             // 可见人数加候补人数，0 表示不限
-	guard    atomic.Pointer[T] // 指向不可变的节点分数，未满时为 nil
-	lock     sync.RWMutex
-	writer   sync.Mutex
+	guard    atomic.Pointer[T] // 独立的只读门槛快照，不能与可原地改分的节点共享地址
+	writer   sync.Mutex        // 串行化写入，定位前驱、校验和存储 I/O 期间允许并发读
+	lock     sync.RWMutex      // 读操作持有读锁，写操作仅在提交内存变更时持有写锁
 	storage  Storage[T]
 	batch    AtomicStorage[T]
 	full     bool
@@ -59,6 +59,14 @@ func (this *ZSet[T]) canEnter(score T) bool {
 	return guard == nil || this.zsl.precedesScore(score, *guard)
 }
 
+// guardNode 仅在容量已满时调用。只有存在暂留成员时，守门员才位于表尾之前。
+func (this *ZSet[T]) guardNode() *zNode[T] {
+	if this.zsl.length == this.capacity {
+		return this.zsl.tail
+	}
+	return this.zsl.zslElement(this.capacity - 1)
+}
+
 func (this *ZSet[T]) updateGuard() {
 	if this.capacity == 0 {
 		return
@@ -67,7 +75,12 @@ func (this *ZSet[T]) updateGuard() {
 		this.guard.Store(nil)
 		return
 	}
-	this.guard.Store(&this.zsl.zslElement(this.capacity - 1).score)
+	score := this.guardNode().score
+	if current := this.guard.Load(); current == nil || *current != score {
+		snapshot := new(T)
+		*snapshot = score
+		this.guard.Store(snapshot)
+	}
 }
 
 // ZAdd 插入或更新成员，返回实际保存的分数。未启用全量存储且被守门员拒绝时返回 0 和 nil。
@@ -111,23 +124,19 @@ func (this *ZSet[T]) add(old, delta T) (T, error) {
 	return this.checkedScore(sum)
 }
 
-// locateForWrite 在修改存储前校验字典和跳表。持久化期间 writer 锁保证前驱不会变化。
-func (this *ZSet[T]) locateForWrite(key string, update *[zSkipListMaxLevel]*zNode[T]) (*zNode[T], int64, error) {
+// memberForWrite 在修改存储前校验字典和跳表。writer 锁保证提交前没有其他写入。
+func (this *ZSet[T]) memberForWrite(key string) (*zNode[T], error) {
 	if int64(len(this.dict)) != this.zsl.length {
-		return nil, -1, ErrIndexMismatch
+		return nil, ErrIndexMismatch
 	}
 	node, ok := this.dict[key]
 	if !ok {
-		return nil, -1, nil
+		return nil, nil
 	}
-	if node == nil || node.id != key {
-		return nil, -1, ErrIndexMismatch
+	if node == nil || node.id != key || !this.zsl.linked(node) {
+		return nil, ErrIndexMismatch
 	}
-	rank := this.zsl.locate(node, update)
-	if rank < 0 {
-		return nil, -1, ErrIndexMismatch
-	}
-	return node, rank, nil
+	return node, nil
 }
 
 func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
@@ -135,10 +144,9 @@ func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
 	if err != nil {
 		return 0, err
 	}
-	this.beginWrite()
-	defer this.endWrite()
-	var update [zSkipListMaxLevel]*zNode[T]
-	node, oldRank, err := this.locateForWrite(key, &update)
+	this.writer.Lock()
+	defer this.writer.Unlock()
+	node, err := this.memberForWrite(key)
 	if err != nil {
 		return 0, err
 	}
@@ -170,6 +178,16 @@ func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
 		return 0, nil
 	}
 
+	var update [zSkipListMaxLevel]*zNode[T]
+	oldRank := int64(-1)
+	stay := exists && this.zsl.canStay(node, score)
+	if exists && !stay {
+		oldRank = this.zsl.locate(node, &update)
+		if oldRank < 0 {
+			return 0, ErrIndexMismatch
+		}
+	}
+
 	trim := !exists && this.capacity > 0 && this.zsl.length+1-this.capacity >= cleanupBufferSize
 	if trim {
 		// 新成员插入后，原守门员及其后的节点将被批量摘除。
@@ -178,17 +196,31 @@ func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
 		}
 	}
 	if this.storage != nil {
-		if err := this.persist(key, score, old, oldRank); err != nil {
+		if err := this.persist(key, score, node, oldRank); err != nil {
 			return 0, err
 		}
 	}
 	if !admitted {
 		return score, nil
 	}
+	this.lock.Lock()
+	defer this.lock.Unlock()
+	if stay {
+		node.score = score
+		node.sequence = this.zsl.nextSequence()
+		// 名次不变时只有原门槛同分组可能改变门槛。
+		if current := this.guard.Load(); current != nil && *current == old {
+			this.updateGuard()
+		}
+		return score, nil
+	}
 	if exists {
 		this.zsl.zslDeleteNode(node, &update)
+		node.score = score
+		this.zsl.link(node)
+	} else {
+		this.dict[key] = this.zsl.zslInsert(score, key)
 	}
-	this.dict[key] = this.zsl.zslInsert(score, key)
 	if trim {
 		this.zsl.zslDeleteRangeByRank(this.capacity, this.zsl.length-1, this.dict)
 	}
@@ -198,19 +230,25 @@ func (this *ZSet[T]) upsert(score T, key string, incr bool) (T, error) {
 
 // ZRem 删除指定成员，包括仍在等待懒淘汰的成员。
 func (this *ZSet[T]) ZRem(key string) (bool, error) {
-	this.beginWrite()
-	defer this.endWrite()
+	this.writer.Lock()
+	defer this.writer.Unlock()
 	var update [zSkipListMaxLevel]*zNode[T]
-	node, rank, err := this.locateForWrite(key, &update)
+	node, err := this.memberForWrite(key)
 	if err != nil {
 		return false, err
 	}
+	var rank int64
 	if node == nil {
 		if !this.full {
 			return false, nil
 		}
 		if _, ok, err := this.lookup(key); err != nil || !ok {
 			return false, err
+		}
+	} else {
+		rank = this.zsl.locate(node, &update)
+		if rank < 0 {
+			return false, ErrIndexMismatch
 		}
 	}
 	if this.storage != nil && (this.full || this.capacity == 0 || rank < this.capacity) {
@@ -219,6 +257,8 @@ func (this *ZSet[T]) ZRem(key string) (bool, error) {
 		}
 	}
 	if node != nil {
+		this.lock.Lock()
+		defer this.lock.Unlock()
 		this.zsl.zslDeleteNode(node, &update)
 		delete(this.dict, key)
 		this.updateGuard()
@@ -228,15 +268,15 @@ func (this *ZSet[T]) ZRem(key string) (bool, error) {
 
 // ZRemRangeByRank 删除可见排名闭区间内的元素，支持负索引。
 func (this *ZSet[T]) ZRemRangeByRank(start, end int64) (int64, error) {
-	this.beginWrite()
-	defer this.endWrite()
+	this.writer.Lock()
+	defer this.writer.Unlock()
 	return this.removeRange(this.rankRange(start, end))
 }
 
 // ZRemRangeByScore 删除可见成员中分数在闭区间内的元素。
 func (this *ZSet[T]) ZRemRangeByScore(min, max T) (int64, error) {
-	this.beginWrite()
-	defer this.endWrite()
+	this.writer.Lock()
+	defer this.writer.Unlock()
 	return this.removeRange(this.scoreRange(min, max))
 }
 
@@ -253,6 +293,8 @@ func (this *ZSet[T]) removeRange(start, end int64) (int64, error) {
 			return 0, err
 		}
 	}
+	this.lock.Lock()
+	defer this.lock.Unlock()
 	removed := this.zsl.zslDeleteRangeByRank(start, end, this.dict)
 	this.updateGuard()
 	return removed, nil
@@ -263,10 +305,10 @@ func (this *ZSet[T]) ZRank(key string) (rank int64, score T) {
 	this.lock.RLock()
 	defer this.lock.RUnlock()
 	node := this.dict[key]
-	if node == nil || node.id != key {
+	if node == nil || node.id != key || !this.zsl.linked(node) {
 		return -1, 0
 	}
-	rank = this.zsl.locate(node, nil)
+	rank = this.zsl.rankFromNode(node)
 	if rank < 0 || (this.maxSize > 0 && rank >= this.maxSize) {
 		return -1, 0
 	}
