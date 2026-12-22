@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/scc"
@@ -120,10 +119,8 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	}
 }
 
-// Close 外部关闭程序。与停服信号共用同一个停止流程(见 stop):只执行一次,
-// 多处同时调用时都等这一次走完才返回。
-// 🔴 不要在 EventTypStopping、EventTypStopped 的监听器或模块 Close 里调用:那时停止流程
-// 正在执行,再调用会等它自己走完,永远返回不了
+// Close 外部关闭程序,返回本次调用是否为执行者(见 stop):true=本次调用执行了停止,
+// false=已有停止在进行(立即返回,不等待不重入)。
 func Close() bool {
 	return stop()
 }
@@ -152,43 +149,47 @@ func showConfig() {
 	logger.Info(strings.Join(log, "\n"))
 }
 
-// stopOnce 停止流程只执行一次。sync.Once 保证后到的调用方在 Do 里等先到者的函数返回,
-// 所以后到者返回时整个停止流程(含模块 Close、scc.Wait)已经走完。
+// stop 尝试执行停止流程,返回本次调用是否为执行者(2026-12-22 F9 定稿:纯状态,无 Once/channel)。
 //
-// 🔴 后到者不能直接返回:停服信号与 Close() 可能同时到达,WaitForSystemExit 在主协程
-// defer stop(),主协程一返回进程就可能退出,
-// 先到者还在执行的 EventTypStopping 监听器(业务落库)会被拦腰截断
-var stopOnce sync.Once
-
-// stop 正常停止流程为 EventTypStopping → scc.Cancel → 逆序 Module.Close → scc.Wait。
+// 正常序列:EventTypStopping 广播(仅从 Started 进入)→ scc.Cancel → 逆序模块 Close
+// → scc.Wait → finish()(退出自检与日志)→ **phase.Set(Stopped) 为最后一条语句**——
+// Stopped 即「停止流程全部完成」,等待者只看 phase,无旁路完成位。
+//
+// 执行者由 phase CAS 裁决:后到者直接返回 false,不等不阻塞——等待是主协程
+// (WaitForSystemExit,见 signal.go)的职责;其它调用方(含模块 Close/监听器内误调)
+// 立即返回,不存在旧版「等自己走完」的自锁陷阱。
 //
 // EventTypStopping 在 scc.Cancel 之前发出:此时协程、模块、监听都还在运行,业务可以在这里
 // 停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久,cosgo 不设时限,
-// 时限由监听器自己控制;监听器返回的错误按 Fatal 级记日志(见 emit),不中断停止流程
-func stop() (stopped bool) {
-	stopOnce.Do(func() {
-		started := phase.CompareAndSet(phase.Started, phase.Stopping)
-		if started {
-			_ = emit(EventTypStopping, false)
-		} else {
-			// 未完成启动，不对半初始化模块广播保存事件。
-			phase.Set(phase.Stopping)
-		}
-		scc.Cancel()
-		logger.Info("App will stop")
-		// 模块同步逆序关闭，之后才 Wait。早期退出时有些模块尚未 Start，
-		// 不能把 Start 和 Close 当作 WaitGroup 的 Add / Done 配对。
-		for _, module := range slices.Backward(modules) {
-			closeModule(module)
-		}
-		if err := scc.Wait(0); err != nil {
-			logger.Warn("App Stop Error:%v", err)
-		}
-		phase.Set(phase.Stopped)
-		if started {
-			finish()
-		}
-	})
+// 时限由监听器自己控制;监听器返回的错误按 Fatal 级记日志(见 emit),不中断停止流程。
+//
+// ⚠ 启动期(Starting 段)调用可能与 Start 的 Starting→Started 迁移撞车:CAS 失败返回
+// false,本次停止请求落空,调用方重试即可;主协程路径不会遇到(其 stop 只在 Start
+// 完成后的信号循环退出时执行)。从 Init/Starting 进入的关闭不广播 Stopping(半初始
+// 化模块无保存语义),收尾 finish 由 Start 的 defer 补上(见 Start)。
+func stop() bool {
+	from := phase.Get()
+	if from >= phase.Stopping {
+		return false //已有停止在进行:本次调用不是执行者
+	}
+	if !phase.CompareAndSet(from, phase.Stopping) {
+		return false
+	}
+	if from == phase.Started {
+		_ = emit(EventTypStopping, false)
+	}
+	scc.Cancel()
+	logger.Info("App will stop")
+	for _, module := range slices.Backward(modules) {
+		closeModule(module)
+	}
+	if err := scc.Wait(0); err != nil {
+		logger.Warn("App Stop Error:%v", err)
+	}
+	if from == phase.Started {
+		finish() //退出自检、EventTypStopped、logger.Close()
+	}
+	phase.Set(phase.Stopped) //🔴 最后一条:含 finish 全部完成
 	return true
 }
 

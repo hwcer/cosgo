@@ -7,9 +7,21 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
 )
+
+// waitStopped 等执行者走完整个停止流程(含 finish 的退出自检与日志落盘)。
+//
+// 只供主协程(WaitForSystemExit 的 defer)使用:主协程一返回进程就退出,不能先于
+// 还在执行的保存返回。Stopped 是停止流程的最后一条语句(见 stop),轮询它即等全部
+// 完成——等状态,不持锁。
+func waitStopped() {
+	for phase.Get() < phase.Stopped {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // SignalReload 重新加载系统信号 kill -10 pid
 var SignalReload syscall.Signal = 0xa
@@ -20,7 +32,12 @@ var GCSummaryTime time.Duration = time.Second * 300
 func WaitForSystemExit() {
 	ch := make(chan os.Signal, 1)
 	timer := time.NewTimer(GCSummaryTime)
-	defer stop()
+	defer func() {
+		if stop() {
+			return //本协程就是执行者,全程已走完
+		}
+		waitStopped()
+	}()
 	defer timer.Stop()
 	ctx, cancel := scc.WithCancel()
 	defer cancel()

@@ -56,7 +56,7 @@ Start() → Config.Init() → writePidFile → emit(EventTypBegin)
   → Module.Close() (reverse order) → scc.Wait() → phase.Stopped → deletePidFile → emit(EventTypStopped)
 ```
 
-`stop()` 通过 `sync.Once` 保证并发调用方等待同一次关闭完成。仅从 `Started` 进入 `Stopping` 时，在 `scc.Cancel()` 前同步广播 `EventTypStopping`。启动成功后，阻塞和非阻塞模式都由 `stop()` 在 `scc.Wait` 后同步广播 `EventTypStopped`，随后关闭日志。两种停止事件的监听器和模块 `Close` 中都不能递归调用 `cosgo.Close()`，否则会死锁。
+`stop()` 由 `phase.CompareAndSet` 决定唯一执行关闭的调用方。只有从 `Started` 进入 `Stopping` 才在 `scc.Cancel()` 前同步广播 `EventTypStopping`，未启动完成时直接清理资源。正常停服时，阻塞和非阻塞模式都在 `scc.Wait` 后同步广播 `EventTypStopped`，关闭日志后才通过 `stopDone` 通知并发调用方。两种停止事件的监听器和模块 `Close` 中都不能递归调用 `cosgo.Close()`，否则会死锁。
 
 Configuration priority (high to low): runtime `Set()` > CLI flags (pflag) > env vars > config file (TOML) > defaults.
 
