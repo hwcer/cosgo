@@ -52,9 +52,11 @@ Start() → Config.Init() → writePidFile → emit(EventTypBegin)
   → pprofStart → Module.Init() (all, in order) → emit(EventTypLoaded)
   → Options.Process() hook → Module.Start() (all) → emit(EventTypStarted)
   → WaitForSystemExit() [signal loop]
-  → stop() → emit(EventTypClosing) → Module.Close() (reverse order)
-  → scc.Wait() → deletePidFile → emit(EventTypStopped)
+  → stop() → emit(EventTypStopping) → scc.Cancel() → emit(EventTypClosing)
+  → Module.Close() (reverse order) → scc.Wait() → deletePidFile → emit(EventTypStopped)
 ```
+
+`stop()` runs once (`sync.Once`): a signal and `Close()` may race, and every later caller blocks until the first one has finished the whole sequence. `EventTypStopping` fires before `scc.Cancel()`, so goroutines and modules are still alive for business shutdown work; never call `Close()` from a Stopping/Closing listener or a module's `Close` (it would wait on itself).
 
 Configuration priority (high to low): runtime `Set()` > CLI flags (pflag) > env vars > config file (TOML) > defaults.
 

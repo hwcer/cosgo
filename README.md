@@ -93,7 +93,10 @@ cosgo.On(cosgo.EventTypStarted, func() error {
 - `EventTypBegin` — 启动入口
 - `EventTypLoaded` — 所有 `Init` 完成
 - `EventTypStarted` — 所有 `Start` 完成(服务就绪)
-- `EventTypClosing` — 收到退出信号
+- `EventTypStopping` — 停止之前：收到退出信号或调用 `Close()` 后最先发出，先于 `scc.Cancel()` 与 `EventTypClosing`，
+  此时协程、模块、监听都还在运行，业务在这里停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久，
+  cosgo 不设时限；返回的错误按 Fatal 级记日志，不中断停止流程
+- `EventTypClosing` — 开始关闭：`scc.Cancel()` 之后、各模块 `Close` 之前
 - `EventTypStopped` — 所有 `Close` 完成
 - `EventTypReload` — `SIGUSR1` 触发热重载：**重载开始**，先于各模块 `Reload`（如 yyds options 在此重读配置文件，供模块重载使用）
 - `EventTypReloaded` — 热重载**完成**：全部模块 `Reload` 之后发出，监听者读到的是重载后的新状态（如按新配置表增量注册）。
@@ -131,14 +134,18 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 ## 信号处理顺序(优雅关闭)
 
 ```
-收到 SIGINT/SIGTERM
+收到 SIGINT/SIGTERM，或调用 cosgo.Close()
+  → 发 EventTypStopping（协程、模块仍在运行，阻塞到监听器全部返回）
+  → scc.Cancel() 取消所有注册的协程
   → 发 EventTypClosing
   → 逆序调用各 Module.Close()
-  → scc.Cancel() 取消所有注册的协程
   → 等待 goroutine 清理完毕
   → 发 EventTypStopped
   → 进程退出
 ```
+
+停止流程只执行一次。信号和 `Close()` 同时到达、或多处同时调用 `Close()` 时，后到的调用方等先到者把整个流程走完才返回。
+所以不要在 `EventTypStopping` / `EventTypClosing` 的监听器或模块 `Close` 里调用 `Close()`：它会等自己走完，永远返回不了。
 
 ## 贡献
 
