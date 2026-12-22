@@ -50,7 +50,9 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	}
 
 	logger.Info("App Starting")
-	phase.Set(phase.Starting) //启动阶段时钟:后续 phase.Sealed() 守卫以此为基准
+	if !phase.CompareAndSet(phase.Init, phase.Starting) {
+		return
+	}
 	defer func() {
 		if err = deletePidFile(); err != nil {
 			logger.Warn("App delete pid file err:%v", err)
@@ -90,7 +92,9 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	showConfig()
 	//=========================启动模块=============================
 	for _, v := range modules {
-		scc.Add(1)
+		if !phase.Is(phase.Starting) {
+			return
+		}
 		if err = v.Start(); err != nil {
 			logger.Fatal("mod[%v] start err:%v", v.Id(), err)
 		} else {
@@ -106,7 +110,9 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	// 封板时钟统一由 phase 包承载,session 等其他需要封板的模块直接读 phase.Sealed(),
 	// 根包不再级联调用各自的 Seal* 函数
 	//启动完成,推进 phase 至 Started:封板时钟统一由 phase 承载,
-	phase.Set(phase.Started)
+	if !phase.CompareAndSet(phase.Starting, phase.Started) {
+		return
+	}
 	//事件表根/session、业务自定义的"仅启动期注册"守卫都直接读 phase.Sealed(),
 	//不再需要根包逐一级联调用各自的 Seal* 函数(见 phase 包)
 	Options.Banner()
@@ -163,26 +169,29 @@ var stopOnce sync.Once
 // 时限由监听器自己控制;监听器返回的错误按 Fatal 级记日志(见 emit),不中断停止流程
 func stop() (stopped bool) {
 	stopOnce.Do(func() {
-		_ = emit(EventTypStopping, false)
-		if !scc.Cancel() {
-			return
+		if phase.CompareAndSet(phase.Started, phase.Stopping) {
+			_ = emit(EventTypStopping, false)
+		} else {
+			// 未完成启动，不对半初始化模块广播保存事件。
+			phase.Set(phase.Stopping)
 		}
-		phase.Set(phase.Closing)
+		scc.Cancel()
 		_ = emit(EventTypClosing, false)
 		logger.Info("App will stop")
+		// 模块同步逆序关闭，之后才 Wait。早期退出时有些模块尚未 Start，
+		// 不能把 Start 和 Close 当作 WaitGroup 的 Add / Done 配对。
 		for _, module := range slices.Backward(modules) {
 			closeModule(module)
 		}
 		if err := scc.Wait(0); err != nil {
 			logger.Warn("App Stop Error:%v", err)
 		}
-		phase.Set(phase.Closed)
+		phase.Set(phase.Stopped)
 	})
 	return true
 }
 
 func closeModule(m Module) {
-	defer scc.Done()
 	defer func() {
 		if err := recover(); err != nil {
 			logger.Info("mod[%v] close err:%v", m.Id(), err)

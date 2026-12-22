@@ -52,12 +52,11 @@ func TestStopOnce(t *testing.T) {
 		return strings.Join(log, ",")
 	}
 	modules = []Module{&stopOrderModule{record: record}}
-	scc.Add(len(modules)) //与 Start 同口径:每个模块占一个计数,closeModule 里 Done
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	On(EventTypStopping, func() error {
 		record("stopping")
-		if scc.Stopped() {
+		if scc.Stopped() || !phase.Is(phase.Stopping) {
 			t.Error("EventTypStopping 的监听器执行时 scc 已经取消")
 		}
 		close(entered)
@@ -65,6 +64,7 @@ func TestStopOnce(t *testing.T) {
 		return nil
 	})
 	On(EventTypClosing, func() error { record("closing"); return nil })
+	phase.Set(phase.Started)
 
 	first, second := make(chan struct{}), make(chan struct{})
 	go func() { Close(); close(first) }()
@@ -102,5 +102,28 @@ func TestStopOnce(t *testing.T) {
 	}
 	if EventTypStopping.String() != "EventTypStopping" {
 		t.Fatalf("事件名: %v", EventTypStopping.String())
+	}
+}
+
+func TestEarlyClose(t *testing.T) {
+	oldModules, oldEvents, oldSCC, oldPhase := modules, events, scc.Default, phase.Get()
+	defer func() {
+		modules, events, scc.Default = oldModules, oldEvents, oldSCC
+		stopOnce = sync.Once{}
+		phase.Set(oldPhase)
+	}()
+	for _, from := range []phase.Type{phase.Init, phase.Starting} {
+		stopOnce = sync.Once{}
+		phase.Set(from)
+		scc.Default = scc.New(nil)
+		events = make(map[EventType][]EventFunc)
+		closed := 0
+		modules = []Module{&stopOrderModule{record: func(string) { closed++ }}}
+		On(EventTypStopping, func() error { t.Error("启动未完成就触发保存"); return nil })
+		Close()
+		Close()
+		if closed != 1 || !scc.Stopped() || !phase.Is(phase.Stopped) {
+			t.Fatalf("从 %v 关闭失败，模块关闭 %d 次，终态 %v", from, closed, phase.Get())
+		}
 	}
 }

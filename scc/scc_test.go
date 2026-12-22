@@ -49,10 +49,10 @@ func TestTickerCancel(t *testing.T) {
 	s.Catch = func(error) {}
 	var n atomic.Int32
 	stopped := make(chan struct{})
-	var cancel context.CancelFunc
-	cancel = s.Ticker(10*time.Millisecond, func(context.Context) {
+	cancel := make(chan context.CancelFunc, 1)
+	cancel <- s.Ticker(10*time.Millisecond, func(context.Context) {
 		if n.Add(1) == 3 {
-			cancel() //第三轮自己停自己，后续不该再触发
+			(<-cancel)() //第三轮自己停自己，通道保证回调拿到已初始化的取消函数
 			close(stopped)
 		}
 	})

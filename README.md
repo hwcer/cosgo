@@ -135,11 +135,11 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 
 ```
 收到 SIGINT/SIGTERM，或调用 cosgo.Close()
-  → 发 EventTypStopping（协程、模块仍在运行，阻塞到监听器全部返回）
+  → 进入 phase.Stopping，从 Started 进入时发 EventTypStopping（等待监听器全部返回）
   → scc.Cancel() 取消所有注册的协程
   → 发 EventTypClosing
   → 逆序调用各 Module.Close()
-  → 等待 goroutine 清理完毕
+  → 等待 goroutine 清理完毕，进入 phase.Stopped
   → 发 EventTypStopped
   → 进程退出
 ```
