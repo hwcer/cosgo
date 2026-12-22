@@ -17,22 +17,20 @@ const (
 	EventTypBegin    EventType = iota //开始启动
 	EventTypLoaded                    //(Init)加载完成
 	EventTypStarted                   //启动完成
-	EventTypClosing                   //开始关闭
+	EventTypStopping                  //停止前同步执行，监听器返回后才调用 scc.Cancel
 	EventTypStopped                   //停止之后
 	EventTypReload                    //reload 开始:先于各模块 Reload(如 yyds options 在此重读配置文件,供模块重载使用)
 	EventTypReloaded                  //reload 完成:全部模块 Reload 之后(读取重载后的新状态,如按新配置表增量注册)
-	EventTypStopping                  //停止之前:先于 scc.Cancel 与 EventTypClosing,协程、模块都还在运行(见 stop)
 )
 
 var eventNames = map[EventType]string{
 	EventTypBegin:    "EventTypBegin",
 	EventTypLoaded:   "EventTypLoaded",
 	EventTypStarted:  "EventTypStarted",
-	EventTypClosing:  "EventTypClosing",
+	EventTypStopping: "EventTypStopping",
 	EventTypStopped:  "EventTypStopped",
 	EventTypReload:   "EventTypReload",
 	EventTypReloaded: "EventTypReloaded",
-	EventTypStopping: "EventTypStopping",
 }
 
 func (e EventType) String() string {
@@ -42,7 +40,7 @@ func (e EventType) String() string {
 	return fmt.Sprintf("EventType(%d)", int32(e))
 }
 
-// events 事件订阅表:本表只服务启停流程(Begin/Loaded/Started/Reload/Stopping/Closing/Stopped),
+// events 事件订阅表只服务于启停和热重载流程，
 // 注册仅发生在启动期——Cosgo.Start 完成后封板(phase.Sealed(),见 phase 包),
 // 封板后再 On 只提示不注册(见 On)。
 // 🔴 契约化的理由:裸 map 下运行期注册会与 emit 构成 concurrent map fatal

@@ -36,7 +36,7 @@ cosgo 是一个 Go 应用脚手架 + 通用工具底座。它负责:
 ```
 cosgo.go    模块注册/启动入口
 config.go   基于 viper 的配置层
-events.go   启停事件广播(Begin/Loaded/Started/Closing/Stopped/Reload)
+events.go   启停与热重载事件广播(Begin/Loaded/Started/Stopping/Stopped/Reload/Reloaded)
 signal.go   SIGINT/SIGHUP/SIGQUIT/SIGTERM/SIGUSR1 处理
 module.go   Module 接口定义
 init.go     应用初始化骨架
@@ -93,10 +93,9 @@ cosgo.On(cosgo.EventTypStarted, func() error {
 - `EventTypBegin` — 启动入口
 - `EventTypLoaded` — 所有 `Init` 完成
 - `EventTypStarted` — 所有 `Start` 完成(服务就绪)
-- `EventTypStopping` — 停止之前：收到退出信号或调用 `Close()` 后最先发出，先于 `scc.Cancel()` 与 `EventTypClosing`，
+- `EventTypStopping` — 已启动的进程收到退出信号或调用 `Close()` 后，在 `scc.Cancel()` 前同步发出。
   此时协程、模块、监听都还在运行，业务在这里停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久，
   cosgo 不设时限；返回的错误按 Fatal 级记日志，不中断停止流程
-- `EventTypClosing` — 开始关闭：`scc.Cancel()` 之后、各模块 `Close` 之前
 - `EventTypStopped` — 所有 `Close` 完成
 - `EventTypReload` — `SIGUSR1` 触发热重载：**重载开始**，先于各模块 `Reload`（如 yyds options 在此重读配置文件，供模块重载使用）
 - `EventTypReloaded` — 热重载**完成**：全部模块 `Reload` 之后发出，监听者读到的是重载后的新状态（如按新配置表增量注册）。
@@ -137,7 +136,6 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 收到 SIGINT/SIGTERM，或调用 cosgo.Close()
   → 进入 phase.Stopping，从 Started 进入时发 EventTypStopping（等待监听器全部返回）
   → scc.Cancel() 取消所有注册的协程
-  → 发 EventTypClosing
   → 逆序调用各 Module.Close()
   → 等待 goroutine 清理完毕，进入 phase.Stopped
   → 发 EventTypStopped
@@ -145,7 +143,7 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 ```
 
 停止流程只执行一次。信号和 `Close()` 同时到达、或多处同时调用 `Close()` 时，后到的调用方等先到者把整个流程走完才返回。
-所以不要在 `EventTypStopping` / `EventTypClosing` 的监听器或模块 `Close` 里调用 `Close()`：它会等自己走完，永远返回不了。
+在 `EventTypStopping` 监听器或模块 `Close` 里再次调用 `cosgo.Close()` 会导致死锁。
 
 ## 贡献
 

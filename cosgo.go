@@ -124,7 +124,7 @@ func Start(waitForSystemExit bool, mods ...Module) {
 
 // Close 外部关闭程序。与停服信号共用同一个停止流程(见 stop):只执行一次,
 // 多处同时调用时都等这一次走完才返回。
-// 🔴 不要在 EventTypStopping/EventTypClosing 的监听器或模块 Close 里调用:那时停止流程
+// 🔴 不要在 EventTypStopping 的监听器或模块 Close 里调用:那时停止流程
 // 正在执行,再调用会等它自己走完,永远返回不了
 func Close() bool {
 	return stop()
@@ -162,7 +162,7 @@ func showConfig() {
 // 先到者还在执行的 EventTypStopping 监听器(业务落库)会被拦腰截断
 var stopOnce sync.Once
 
-// stop 停止流程:EventTypStopping → scc.Cancel → EventTypClosing → 逆序 Module.Close → scc.Wait。
+// stop 正常停止流程为 EventTypStopping → scc.Cancel → 逆序 Module.Close → scc.Wait。
 //
 // EventTypStopping 在 scc.Cancel 之前发出:此时协程、模块、监听都还在运行,业务可以在这里
 // 停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久,cosgo 不设时限,
@@ -176,7 +176,6 @@ func stop() (stopped bool) {
 			phase.Set(phase.Stopping)
 		}
 		scc.Cancel()
-		_ = emit(EventTypClosing, false)
 		logger.Info("App will stop")
 		// 模块同步逆序关闭，之后才 Wait。早期退出时有些模块尚未 Start，
 		// 不能把 Start 和 Close 当作 WaitGroup 的 Add / Done 配对。

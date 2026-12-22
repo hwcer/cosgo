@@ -52,11 +52,11 @@ Start() → Config.Init() → writePidFile → emit(EventTypBegin)
   → pprofStart → Module.Init() (all, in order) → emit(EventTypLoaded)
   → Options.Process() hook → Module.Start() (all) → emit(EventTypStarted)
   → WaitForSystemExit() [signal loop]
-  → stop() → phase.Stopping → emit(EventTypStopping) → scc.Cancel() → emit(EventTypClosing)
+  → stop() → phase.Stopping → emit(EventTypStopping) → scc.Cancel()
   → Module.Close() (reverse order) → scc.Wait() → phase.Stopped → deletePidFile → emit(EventTypStopped)
 ```
 
-`stop()` runs once (`sync.Once`): a signal and `Close()` may race, and every later caller blocks until the first one has finished the whole sequence. `EventTypStopping` fires before `scc.Cancel()`, so goroutines and modules are still alive for business shutdown work; never call `Close()` from a Stopping/Closing listener or a module's `Close` (it would wait on itself).
+`stop()` 通过 `sync.Once` 保证并发调用方等待同一次关闭完成。仅从 `Started` 进入 `Stopping` 时，在 `scc.Cancel()` 前同步广播 `EventTypStopping`。在该事件的监听器或模块 `Close` 中再次调用 `cosgo.Close()` 会导致死锁。
 
 Configuration priority (high to low): runtime `Set()` > CLI flags (pflag) > env vars > config file (TOML) > defaults.
 

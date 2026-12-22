@@ -21,7 +21,7 @@ func (m *stopOrderModule) Start() error { return nil }
 func (m *stopOrderModule) Close() error { m.record("close"); return nil }
 
 // TestStopOnce 停止流程的三条约定:
-//   - EventTypStopping 先于 scc.Cancel 与 EventTypClosing,监听器执行时协程还没取消;
+//   - EventTypStopping 先于 scc.Cancel，取消后才关闭模块。
 //   - 只执行一次;
 //   - 后到的调用方等先到者走完整个流程才返回。
 //
@@ -57,13 +57,13 @@ func TestStopOnce(t *testing.T) {
 	On(EventTypStopping, func() error {
 		record("stopping")
 		if scc.Stopped() || !phase.Is(phase.Stopping) {
-			t.Error("EventTypStopping 的监听器执行时 scc 已经取消")
+			t.Errorf("停止监听执行时阶段为 %v，scc.Stopped=%v", phase.Get(), scc.Stopped())
 		}
 		close(entered)
 		<-release
 		return nil
 	})
-	On(EventTypClosing, func() error { record("closing"); return nil })
+	scc.Trigger(func() { record("cancel") })
 	phase.Set(phase.Started)
 
 	first, second := make(chan struct{}), make(chan struct{})
@@ -88,16 +88,17 @@ func TestStopOnce(t *testing.T) {
 			t.Fatalf("%s的调用方没有返回", name)
 		}
 	}
-	if got := joined(); got != "stopping,closing,close" {
-		t.Fatalf("停止时序应为 stopping,closing,close,实际 %v", got)
+	const want = "stopping,cancel,close"
+	if got := joined(); got != want {
+		t.Fatalf("停止时序应为 %s，实际 %s", want, got)
 	}
-	if !scc.Stopped() || !phase.Is(phase.Closed) {
+	if !scc.Stopped() || !phase.Is(phase.Stopped) {
 		t.Fatalf("走完之后 scc.Stopped=%v phase=%v", scc.Stopped(), phase.Get())
 	}
 
 	//走完之后再调用:立即返回,不再执行
 	Close()
-	if got := joined(); got != "stopping,closing,close" {
+	if got := joined(); got != want {
 		t.Fatalf("停止流程执行了不止一次: %v", got)
 	}
 	if EventTypStopping.String() != "EventTypStopping" {

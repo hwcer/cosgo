@@ -26,12 +26,8 @@ const (
 	Init     Type = iota //构造期/未启动
 	Starting             //Start 执行中:模块逐个 Init/Start,监听类模块已可受理请求
 	Started              //启动完成——🔴 封板点:仅启动期注册自此拒绝
-	Stopping             //停止中:EventTypStopping 已广播,保存类监听器执行完毕后 scc 才 Cancel
+	Stopping             //停止中，完成启动的进程在此阶段广播 EventTypStopping
 	Stopped              //已停止
-
-	// 保留旧阶段名，已有模块可以独立升级。
-	Closing = Stopping
-	Closed  = Stopped
 )
 
 var names = map[Type]string{
