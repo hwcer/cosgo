@@ -53,13 +53,13 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	if !phase.CompareAndSet(phase.Init, phase.Starting) {
 		return
 	}
+	// 启动中途返回仍由 Start 收尾。进入 Started 后交给 stop，
+	// 非阻塞启动返回时进程仍在运行，不能提前发停止事件或关日志。
+	started := false
 	defer func() {
-		if err = deletePidFile(); err != nil {
-			logger.Warn("App delete pid file err:%v", err)
+		if !started {
+			finish()
 		}
-		logger.Info("App Closed")
-		_ = emit(EventTypStopped, false)
-		_ = logger.Close()
 	}()
 
 	if err = emit(EventTypBegin, true); err != nil {
@@ -70,9 +70,6 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	if err = pprofStart(); err != nil {
 		logger.Fatal("pprofStart err:%v", err)
 	}
-	defer func() {
-		_ = pprofClose()
-	}()
 	for _, v := range modules {
 		if err = v.Init(); err != nil {
 			logger.Fatal("mod[%v] init err:%v", v.Id(), err)
@@ -110,7 +107,8 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	// 封板时钟统一由 phase 包承载,session 等其他需要封板的模块直接读 phase.Sealed(),
 	// 根包不再级联调用各自的 Seal* 函数
 	//启动完成,推进 phase 至 Started:封板时钟统一由 phase 承载,
-	if !phase.CompareAndSet(phase.Starting, phase.Started) {
+	started = phase.CompareAndSet(phase.Starting, phase.Started)
+	if !started {
 		return
 	}
 	//事件表根/session、业务自定义的"仅启动期注册"守卫都直接读 phase.Sealed(),
@@ -124,7 +122,7 @@ func Start(waitForSystemExit bool, mods ...Module) {
 
 // Close 外部关闭程序。与停服信号共用同一个停止流程(见 stop):只执行一次,
 // 多处同时调用时都等这一次走完才返回。
-// 🔴 不要在 EventTypStopping 的监听器或模块 Close 里调用:那时停止流程
+// 🔴 不要在 EventTypStopping、EventTypStopped 的监听器或模块 Close 里调用:那时停止流程
 // 正在执行,再调用会等它自己走完,永远返回不了
 func Close() bool {
 	return stop()
@@ -158,7 +156,7 @@ func showConfig() {
 // 所以后到者返回时整个停止流程(含模块 Close、scc.Wait)已经走完。
 //
 // 🔴 后到者不能直接返回:停服信号与 Close() 可能同时到达,WaitForSystemExit 在主协程
-// defer stop(),主协程一返回就走 Start 的收尾(删 pid 文件、关日志),进程随即退出,
+// defer stop(),主协程一返回进程就可能退出,
 // 先到者还在执行的 EventTypStopping 监听器(业务落库)会被拦腰截断
 var stopOnce sync.Once
 
@@ -169,7 +167,8 @@ var stopOnce sync.Once
 // 时限由监听器自己控制;监听器返回的错误按 Fatal 级记日志(见 emit),不中断停止流程
 func stop() (stopped bool) {
 	stopOnce.Do(func() {
-		if phase.CompareAndSet(phase.Started, phase.Stopping) {
+		started := phase.CompareAndSet(phase.Started, phase.Stopping)
+		if started {
 			_ = emit(EventTypStopping, false)
 		} else {
 			// 未完成启动，不对半初始化模块广播保存事件。
@@ -186,8 +185,21 @@ func stop() (stopped bool) {
 			logger.Warn("App Stop Error:%v", err)
 		}
 		phase.Set(phase.Stopped)
+		if started {
+			finish()
+		}
 	})
 	return true
+}
+
+func finish() {
+	_ = pprofClose()
+	if err := deletePidFile(); err != nil {
+		logger.Warn("App delete pid file err:%v", err)
+	}
+	logger.Info("App Closed")
+	_ = emit(EventTypStopped, false)
+	_ = logger.Close()
 }
 
 func closeModule(m Module) {

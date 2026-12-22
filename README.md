@@ -143,7 +143,8 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 ```
 
 停止流程只执行一次。信号和 `Close()` 同时到达、或多处同时调用 `Close()` 时，后到的调用方等先到者把整个流程走完才返回。
-在 `EventTypStopping` 监听器或模块 `Close` 里再次调用 `cosgo.Close()` 会导致死锁。
+`Start(false)` 成功返回后继续保留进程文件和日志，调用方要在退出前调用 `cosgo.Close()`。两种启动方式都在协程退出后同步发出 `EventTypStopped`，再关闭日志。
+在 `EventTypStopping`、`EventTypStopped` 监听器或模块 `Close` 里再次调用 `cosgo.Close()` 会导致死锁。
 
 ## 贡献
 
