@@ -19,6 +19,13 @@ func reload() {
 		logger.Info("Reload Config Finish\n")
 	}()
 	logger.Info("Start reload Config\n")
+	//先重读配置文件本体再广播/重载模块：模块的 Reload 靠 Unmarshal cosgo.Config
+	//拿新值，跳过这步它们只会拿到启动时的旧缓存（2026-12-23 修「热更不重读
+	//toml」缺口）。解析失败=本次热更中止，Alert 留痕，进程带着旧值继续跑。
+	if err := Config.Reload(); err != nil {
+		logger.Alert("reload config error,热更中止:%v", err)
+		return
+	}
 	_ = emit(EventTypReload, false) //重载开始:先于各模块 Reload
 	for _, m := range modules {
 		if r, ok := m.(Reload); ok {

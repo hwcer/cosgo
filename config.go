@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/logger"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -66,21 +67,14 @@ func (this *config) Flags(name, shorthand string, value any, usage string) any {
 	return nil
 }
 
-func (this *config) Init() (err error) {
-	if !this.init.CompareAndSwap(0, 1) {
-		return nil
-	}
-	pflag.Parse()
+// load 发现并合并配置文件，应用顶层 maintain 到 phase。
+// Init（首载）与 Reload（热更）共用：热更按同一套发现规则重读，文件清单确定性
+// 相同；merge 只覆盖出现的键（改值场景够用，删除键不会从缓存消失）。
+//
+// ⚠️ 本方法写 viper——只在启动协程与 reload 协程调用，请求期禁止直读
+// cosgo.Config（需要热更值的模块在自己的 Reload 里 Unmarshal 成快照）。
+func (this *config) load() (err error) {
 	appName := Name()
-	if err = this.BindPFlags(pflag.CommandLine); err != nil {
-		return err
-	}
-	//是否重新设置了工作目录
-	dir := Config.GetString(AppWorkerDir)
-	if dir == "" || strings.TrimSuffix(dir, "/") == "." {
-		Config.Set(AppWorkerDir, Config.GetString(AppBinDir))
-	}
-
 	ext := Config.GetString(AppConfigNameConfigFileExt)
 	//通过基础配置读取  config.toml
 	if f, exist := configExist(Abs("config"), ext); exist {
@@ -107,6 +101,37 @@ func (this *config) Init() (err error) {
 			return err
 		}
 	}
+	//顶层 maintain：显式设置才应用（IsSet 守卫）——存量配置零影响，gomcp /
+	//master 推送等运行期置位不会被没有该键的 reload 悄悄清掉。config 是这个
+	//开关的持久权威：写了就生效、写啥是啥；运行期置位者是临时覆盖。
+	if this.IsSet(AppMaintain) {
+		phase.Maintain(this.GetBool(AppMaintain))
+	}
+	return
+}
+
+// Reload 热更：重读配置文件并重新应用 maintain，其余键交给各模块自己的 Reload
+// 消化（由 cosgo.reload 在模块 Reload 之前调用，保证它们 Unmarshal 到新值）。
+func (this *config) Reload() error {
+	return this.load()
+}
+
+func (this *config) Init() (err error) {
+	if !this.init.CompareAndSwap(0, 1) {
+		return nil
+	}
+	pflag.Parse()
+	if err = this.BindPFlags(pflag.CommandLine); err != nil {
+		return err
+	}
+	//是否重新设置了工作目录
+	dir := Config.GetString(AppWorkerDir)
+	if dir == "" || strings.TrimSuffix(dir, "/") == "." {
+		Config.Set(AppWorkerDir, Config.GetString(AppBinDir))
+	}
+	if err = this.load(); err != nil {
+		return err
+	}
 
 	debug := this.GetBool(AppDebug)
 	if this.IsSet(AppConfigNameLogsLevel) {
@@ -129,7 +154,7 @@ func (this *config) Init() (err error) {
 			return osErr
 		}
 		if osErr == nil && stat.IsDir() {
-			file = filepath.Join(file, appName+".pid")
+			file = filepath.Join(file, Name()+".pid")
 		}
 		this.Set(AppConfigNamePidFile, file)
 	}

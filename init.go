@@ -11,6 +11,7 @@ const (
 	AppName                     string = "name"
 	AppPprof                    string = "pprof"
 	AppDebug                    string = "debug"
+	AppMaintain                 string = "maintain"      //维护开关,所有 cosgo 进程共用同一份配置
 	AppBinDir                   string = "bin"           //程序目录
 	AppWorkerDir                string = "dir"           //工作目录
 	AppConfigNamePidFile        string = "pid"           //pid file dir
