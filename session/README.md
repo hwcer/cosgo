@@ -18,6 +18,8 @@ if err != nil { log.Fatal(err) }
 session.Options.Storage = redisStorage
 ```
 
+通过地址创建 Redis 后端时，请在 `cosgo` 启动完成前调用 `session.NewRedis`。后台任务退出后，`cosgo.EventTypStopped` 会关闭该客户端。启动完成后仍可传入已有的 `*redis.Client`，由调用方负责关闭。
+
 ## 核心流程
 
 ### 登录/创建

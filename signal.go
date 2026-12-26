@@ -12,48 +12,46 @@ import (
 	"github.com/hwcer/logger"
 )
 
-// waitStopped 等执行者走完整个停止流程(含 finish 的退出自检与日志落盘)。
-//
-// 只供主协程(WaitForSystemExit 的 defer)使用:主协程一返回进程就退出,不能先于
-// 还在执行的保存返回。Stopped 是停止流程的最后一条语句(见 stop),轮询它即等全部
-// 完成——等状态,不持锁。
-func waitStopped() {
-	for phase.Get() < phase.Stopped {
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // SignalReload 重新加载系统信号 kill -10 pid
 var SignalReload syscall.Signal = 0xa
 
 // GCSummaryTime 报告性能摘要时间间隔
 var GCSummaryTime time.Duration = time.Second * 300
 
+// WaitForSystemExit 由主协程监听退出信号并等待关机完成。不能在全局 SCC 的协程内等待。
 func WaitForSystemExit() {
 	ch := make(chan os.Signal, 1)
-	timer := time.NewTimer(GCSummaryTime)
-	defer func() {
-		if stop() {
-			return //本协程就是执行者,全程已走完
-		}
-		waitStopped()
-	}()
-	defer timer.Stop()
-	ctx, cancel := scc.WithCancel()
-	defer cancel()
-	// 注意: SIGKILL 不可被用户态捕获(staticcheck SA1016),不应出现在 signal.Notify 里
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGTERM, SignalReload)
-	for {
+	defer signal.Stop(ch)
+	waitForSignals(ch)
+}
+
+// 模块关闭失败时继续监听，重复请求统一由 Close 判断。
+func waitForSignals(ch <-chan os.Signal) {
+	done := scc.Default.Context.Done()
+	timer := time.NewTimer(GCSummaryTime)
+	defer timer.Stop()
+	for !phase.Is(phase.Stopped) {
 		select {
 		case sig := <-ch:
-			if stopped := signalNotify(sig); stopped {
-				return
+			if signalNotify(sig) {
+				Close()
+			}
+		case <-done:
+			// 外部直接取消 SCC 时仍触发关闭。只处理一次，避免已关闭的通道空转。
+			done = nil
+			if phase.Get() < phase.Stopping {
+				Close()
 			}
 		case <-timer.C:
-			gcSummaryLogs()
-			timer.Reset(GCSummaryTime)
-		case <-ctx.Done():
-			return
+			if done != nil {
+				gcSummaryLogs()
+				timer.Reset(GCSummaryTime)
+			}
+		}
+		// SCC 取消后仍需等执行者完成模块收尾和日志落盘。
+		if done == nil {
+			timer.Reset(10 * time.Millisecond)
 		}
 	}
 }
@@ -68,7 +66,9 @@ func signalNotify(sig os.Signal) (stopped bool) {
 	logger.Info("收到信号：%v\n", sig)
 	switch sig {
 	case SignalReload:
-		reload()
+		if phase.Get() < phase.Stopping {
+			reload()
+		}
 	case syscall.SIGHUP:
 		SIGHUP()
 	case syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM:

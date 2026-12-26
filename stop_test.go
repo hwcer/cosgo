@@ -2,12 +2,15 @@ package cosgo
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwcer/cosgo/phase"
@@ -24,12 +27,78 @@ func (m *stopOrderModule) Init() error  { return nil }
 func (m *stopOrderModule) Start() error { return nil }
 func (m *stopOrderModule) Close() error { m.record("close"); return nil }
 
-// TestConcurrentClose 停止流程的四条约定(2026-12-22 F9 执行者语义):
-//   - EventTypStopping 先于 scc.Cancel，取消后才关闭模块。
-//   - 只执行一次:phase CAS 裁决执行者,后到者立即返回 false,不重入。
-//   - 非执行者不等待——Close() 在监听器/模块 Close 里误调也只是返回 false,无自锁。
-//   - 等待是主协程的职责(waitStopped):执行者没走到 Stopped(最后一条语句)之前
-//     它不返回——主协程一返回进程就退出,不能先于保存。
+type retryCloseModule struct {
+	stopOrderModule
+	close func() error
+}
+
+func (m *retryCloseModule) Close() error { return m.close() }
+
+type startupModule struct{ stopOrderModule }
+
+func (m *startupModule) Init() error  { m.record("init"); return nil }
+func (m *startupModule) Start() error { m.record("start"); return nil }
+
+func TestSignalRetriesFailedModules(t *testing.T) {
+	oldModules, oldEvents, oldSCC, oldPhase := modules, events, scc.Default, phase.Get()
+	t.Cleanup(func() {
+		_ = logger.SetOutput(logger.Console.Name(), logger.Console)
+		modules, events, scc.Default = oldModules, oldEvents, oldSCC
+		phase.Set(oldPhase)
+		pendingClose = nil
+	})
+	synctest.Test(t, func(t *testing.T) {
+		phase.Set(phase.Init)
+		events = make(map[EventType][]EventFunc)
+		scc.Default = scc.New(context.Background())
+		var stopping, stopped, success, failures, panics int
+		On(EventTypStopping, func() error { return errors.New("通知失败") })
+		On(EventTypStopping, func() error { stopping++; return nil })
+		On(EventTypStopped, func() error { stopped++; return nil })
+		release := make(chan struct{})
+		modules = []Module{
+			&stopOrderModule{record: func(string) { success++ }},
+			&retryCloseModule{close: func() error {
+				panics++
+				if panics == 1 {
+					panic("close panic")
+				}
+				return nil
+			}},
+			&retryCloseModule{close: func() error {
+				failures++
+				if failures == 1 {
+					<-release
+					return errors.New("close failed")
+				}
+				return nil
+			}},
+		}
+		phase.Set(phase.Started)
+		signals := make(chan os.Signal)
+		done := make(chan struct{})
+		go func() { waitForSignals(signals); close(done) }()
+		signals <- syscall.SIGTERM
+		synctest.Wait()
+		signals <- syscall.SIGTERM // 本轮仍在执行，不能并发关闭，也不应排队重试。
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		if !phase.Is(phase.Stopping) || scc.Stopped() || stopping != 1 || stopped != 0 ||
+			failures != 1 || panics != 1 || success != 1 {
+			t.Fatalf("应停在 Stopping 等待信号，阶段 %v，事件 %d/%d，调用 %d/%d/%d", phase.Get(), stopping, stopped, failures, panics, success)
+		}
+		signals <- syscall.SIGTERM
+		<-done
+		if !phase.Is(phase.Stopped) || !scc.Stopped() || stopping != 1 || stopped != 1 ||
+			failures != 2 || panics != 2 || success != 1 {
+			t.Fatalf("应只重试失败的模块，阶段 %v，事件 %d/%d，调用 %d/%d/%d", phase.Get(), stopping, stopped, failures, panics, success)
+		}
+	})
+}
+
+// SCC 内可发起关机。首个请求立即返回 true，后续请求被拒，主协程等到收尾完成。
 func TestConcurrentClose(t *testing.T) {
 	oldModules, oldEvents, oldSCC, oldPhase := modules, events, scc.Default, phase.Get()
 	t.Cleanup(func() {
@@ -65,7 +134,10 @@ func TestConcurrentClose(t *testing.T) {
 		<-release
 		return nil
 	})
-	scc.Trigger(func() { record("cancel") })
+	scc.CGO(func(ctx context.Context) {
+		<-ctx.Done()
+		record("cancel")
+	})
 	checking, checked := make(chan struct{}), make(chan struct{})
 	On(EventTypStopped, func() error {
 		// finish 前移:事件触发时全流程已尽、只差 Stopped 推进,合法状态是 Stopping
@@ -79,9 +151,16 @@ func TestConcurrentClose(t *testing.T) {
 	})
 	phase.Set(phase.Started)
 
-	execRes := make(chan bool, 1)
-	first := make(chan struct{})
-	go func() { execRes <- Close(); close(first) }()
+	accepted := make(chan bool, 1)
+	scc.CGO(func(context.Context) { accepted <- Close() })
+	select {
+	case ok := <-accepted:
+		if !ok || !phase.Is(phase.Stopping) {
+			t.Fatalf("应在返回前受理关机并停止准入，accepted=%v phase=%v", ok, phase.Get())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SCC 内的 Close 不应等待关机完成")
+	}
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -113,31 +192,26 @@ func TestConcurrentClose(t *testing.T) {
 	}
 
 	// 退出核对期间(finish 未完、Stopped 未推进):后到者仍立即 false;
-	// waitStopped(主协程等待)必须等到 Stopped 才返回
+	// waitForSignals(主协程等待)必须等到 Stopped 才返回
 	if got, blocked := late(); blocked {
 		t.Fatal("核对期间的后到者被阻塞")
 	} else if got {
 		t.Fatal("核对期间的后到者不应是执行者")
 	}
 	waitDone := make(chan struct{})
-	go func() { waitStopped(); close(waitDone) }()
+	go func() { waitForSignals(nil); close(waitDone) }()
 	select {
 	case <-waitDone:
-		t.Fatal("执行者未走完(Stopped 未推进)时 waitStopped 提前返回")
+		t.Fatal("执行者未走完(Stopped 未推进)时 waitForSignals 提前返回")
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(checked)
-	for name, ch := range map[string]chan struct{}{"执行者": first, "主协程等待": waitDone} {
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s没有返回", name)
-		}
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SCC 发起关闭后主协程没有返回")
 	}
-	if got := <-execRes; !got {
-		t.Fatal("先到的调用方应为执行者")
-	}
-	const want = "stopping,cancel,close,stopped"
+	const want = "stopping,close,cancel,stopped"
 	if got := joined(); got != want {
 		t.Fatalf("停止时序应为 %s，实际 %s", want, got)
 	}
@@ -192,53 +266,51 @@ func TestStartShutdown(t *testing.T) {
 	})
 	switch mode {
 	case "early":
-		On(EventTypStopping, func() error {
-			t.Error("启动期间关闭不应触发停服保存")
-			return nil
-		})
+		if Close() || !phase.Is(phase.Init) || closing.Load() || scc.Stopped() {
+			t.Fatal("启动前应拒绝关闭并保持 Init")
+		}
+		var calls []string
+		newMod := func(name string) Module {
+			return &startupModule{stopOrderModule{record: func(step string) {
+				if step != "close" && (Close() || !phase.Is(phase.Starting) || closing.Load()) {
+					t.Errorf("%s %s 期间应拒绝关闭并保持 Starting", name, step)
+				}
+				calls = append(calls, name+" "+step)
+			}}}
+		}
 		On(EventTypStarted, func() error {
-			// Started 事件尚未发完，启动流程不能把关闭后的阶段改回 Started。
-			Close()
+			accepted := make(chan bool, 1)
+			go func() { accepted <- Close() }()
+			if <-accepted || !phase.Is(phase.Starting) || closing.Load() {
+				t.Error("启动事件尚未结束时应拒绝并发关闭")
+			}
+			calls = append(calls, "started")
 			return nil
 		})
-		SetBanner(func() { t.Error("关闭后不应宣告启动成功") })
-		Start(true)
+		On(EventTypStopping, func() error { calls = append(calls, "stopping"); return nil })
+		Start(false, newMod("first"), newMod("second"))
+		if !phase.Is(phase.Started) || scc.Stopped() || !Exist(pid) || !Close() {
+			t.Fatal("启动期间被拒的请求不应影响正常启动和后续关机")
+		}
+		WaitForSystemExit()
+		const want = "first init,second init,first start,second start,started,stopping,second close,first close"
+		if got := strings.Join(calls, ","); got != want {
+			t.Fatalf("启停顺序应为 %s，实际 %s", want, got)
+		}
 	case "blocking":
-		SetBanner(func() { go Close() })
+		SetBanner(func() { Close() })
 		Start(true)
 	default:
 		Start(false)
 		if stopped != 0 || !phase.Is(phase.Started) || !Exist(pid) {
 			t.Fatal("非阻塞启动提前执行收尾")
 		}
-		Close()
+		if !Close() {
+			t.Fatal("非阻塞启动后应可发起关机")
+		}
+		WaitForSystemExit()
 	}
 	if stopped != 1 || !phase.Is(phase.Stopped) || Exist(pid) {
 		t.Fatalf("退出核对次数 %d，终态 %v，进程文件残留 %v", stopped, phase.Get(), Exist(pid))
-	}
-}
-
-func TestEarlyClose(t *testing.T) {
-	oldModules, oldEvents, oldSCC, oldPhase := modules, events, scc.Default, phase.Get()
-	defer func() {
-		modules, events, scc.Default = oldModules, oldEvents, oldSCC
-		phase.Set(oldPhase)
-	}()
-	for _, from := range []phase.Type{phase.Init, phase.Starting} {
-		phase.Set(from)
-		scc.Default = scc.New(nil)
-		events = make(map[EventType][]EventFunc)
-		closed := 0
-		modules = []Module{&stopOrderModule{record: func(string) { closed++ }}}
-		On(EventTypStopping, func() error { t.Error("启动未完成就触发保存"); return nil })
-		if !Close() {
-			t.Fatalf("从 %v 关闭时首个调用方应为执行者", from)
-		}
-		if Close() {
-			t.Fatal("第二个调用方不应是执行者")
-		}
-		if closed != 1 || !scc.Stopped() || !phase.Is(phase.Stopped) {
-			t.Fatalf("从 %v 关闭失败，模块关闭 %d 次，终态 %v", from, closed, phase.Get())
-		}
 	}
 }

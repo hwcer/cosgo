@@ -17,7 +17,7 @@ const (
 	EventTypBegin    EventType = iota //开始启动
 	EventTypLoaded                    //(Init)加载完成
 	EventTypStarted                   //启动完成
-	EventTypStopping                  //停止前同步执行，监听器返回后才调用 scc.Cancel
+	EventTypStopping                  //首次进入 Stopping 时同步通知，监听错误不阻止模块关闭
 	EventTypStopped                   //停止之后
 	EventTypReload                    //reload 开始:先于各模块 Reload(如 yyds options 在此重读配置文件,供模块重载使用)
 	EventTypReloaded                  //reload 完成:全部模块 Reload 之后(读取重载后的新状态,如按新配置表增量注册)

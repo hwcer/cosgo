@@ -93,7 +93,7 @@ cosgo.On(cosgo.EventTypStarted, func() error {
 - `EventTypBegin` — 启动入口
 - `EventTypLoaded` — 所有 `Init` 完成
 - `EventTypStarted` — 所有 `Start` 完成(服务就绪)
-- `EventTypStopping` — 已启动的进程收到退出信号或调用 `Close()` 后，在 `scc.Cancel()` 前同步发出。
+- `EventTypStopping` — 进程从 `Started` 进入 `Stopping` 时同步通知一次。监听器报错会记录日志，不能阻止关机。
   此时协程、模块、监听都还在运行，业务在这里停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久，
   cosgo 不设时限；返回的错误按 Fatal 级记日志，不中断停止流程
 - `EventTypStopped` — 所有 `Close` 完成
@@ -133,18 +133,22 @@ pprof: "127.0.0.1:6060"  # 通常仅监听本地
 ## 信号处理顺序(优雅关闭)
 
 ```
-收到 SIGINT/SIGTERM，或调用 cosgo.Close()
-  → 进入 phase.Stopping，从 Started 进入时发 EventTypStopping（等待监听器全部返回）
-  → scc.Cancel() 取消所有注册的协程
-  → 逆序调用各 Module.Close()
-  → 等待 goroutine 清理完毕，进入 phase.Stopped
-  → 发 EventTypStopped
-  → 进程退出
+收到 SIGINT、SIGQUIT、SIGTERM 或调用 cosgo.Close()
+  → 首次进入 phase.Stopping，发出 EventTypStopping
+  → 逆序调用 Module.Close()
+    → 有失败项，保持 Stopping，等待下一次退出信号或 Close()
+    → 全部成功，scc.Cancel() 并等待协程清理完毕
+  → 删除进程文件，发出 EventTypStopped，关闭日志
+  → 进入 phase.Stopped
 ```
 
-停止流程只执行一次。信号和 `Close()` 同时到达、或多处同时调用 `Close()` 时，后到的调用方等先到者把整个流程走完才返回。
-`Start(false)` 成功返回后继续保留进程文件和日志，调用方要在退出前调用 `cosgo.Close()`。两种启动方式都在协程退出后同步发出 `EventTypStopped`，再关闭日志。
-在 `EventTypStopping`、`EventTypStopped` 监听器或模块 `Close` 里再次调用 `cosgo.Close()` 会导致死锁。
+已启动的进程进入 `Stopping` 后不再恢复服务。正在关闭时重复请求直接忽略。一轮结束后，返回错误或发生 panic 的模块会在下一次关闭时按原顺序重试，成功的模块不再调用。停止事件只做通知，必须阻止退出的操作放在模块的 `Close()` 中。模块应能在全局 SCC 取消前完成关闭。
+
+`cosgo.Close()` 异步发起关机，返回 true 表示本次请求已受理。仅在 `Started` 或上一轮关机失败后的 `Stopping` 阶段受理。全局 SCC 中的协程也可以直接调用，随后应及时返回。
+
+`Start(true)` 等待关机完成，模块关闭失败时继续监听信号。使用 `Start(false)` 时，主协程可调用 `cosgo.WaitForSystemExit()` 监听信号并等待退出。不要在全局 SCC 中等待退出。
+
+`Init` 和 `Starting` 期间调用 `Close()` 会返回 false，请求不会排队。所有 `EventTypStarted` 监听器返回后才进入 `Started`。系统退出信号从进入 `WaitForSystemExit()` 时开始监听。
 
 ## 贡献
 

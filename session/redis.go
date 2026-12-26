@@ -8,8 +8,9 @@ import (
 	"time"
 
 	goredis "github.com/go-redis/redis/v8"
+	"github.com/hwcer/cosgo"
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/redis"
-	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
 )
 
@@ -18,6 +19,7 @@ type Redis struct {
 	client *redis.Client
 }
 
+// NewRedis 通过地址创建客户端仅限启动期，传入已有客户端时由调用方负责关闭。
 func NewRedis(address any, prefix ...string) (c *Redis, err error) {
 	// 精确分配容量,避免rkey中append时复用并并发写入底层数组
 	c = &Redis{
@@ -41,13 +43,14 @@ func (this *Redis) init(address string) (err error) {
 	if this.client != nil {
 		return
 	}
+	if phase.Sealed() {
+		return errors.New("session: Redis client must be created before cosgo startup completes")
+	}
 	this.client, err = redis.New(address)
 	if err != nil {
 		return err
 	}
-	scc.Trigger(func() {
-		_ = this.client.Close()
-	})
+	cosgo.On(cosgo.EventTypStopped, this.client.Close)
 	return
 }
 
@@ -84,6 +87,7 @@ func (this *Redis) New(p *Data) error {
 // createScript DEL+HMSET+EXPIRE 原子化(🔴 三步分离时有两类窗口):
 //  1. Del 成功、HMSET 失败(Redis 抖动):旧会话已销毁新会话未建成,双端 token 全失效;
 //  2. HMSET 与 Expire 之间进程崩溃:键无 TTL 永不过期(泄漏)。
+//
 // Lua 脚本在 redis 单线程内原子执行,任一步失败整体不留半成品;
 // 同 uuid 并发 Create/Update 的"在途旧 Submit 落在新 Del 之后"交错残留也一并消除
 var createScript = goredis.NewScript(`

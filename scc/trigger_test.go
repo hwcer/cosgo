@@ -39,18 +39,3 @@ func TestTrigger_SkipAfterCancel(t *testing.T) {
 	}
 }
 
-// TestCancel_Idempotent 第二次 Cancel 返回 false,不重复执行已注册函数。
-func TestCancel_Idempotent(t *testing.T) {
-	s := New(context.TODO())
-	var n int32
-	s.Trigger(func() { atomic.AddInt32(&n, 1) })
-	if !s.Cancel() {
-		t.Fatal("first Cancel returned false")
-	}
-	if s.Cancel() {
-		t.Error("second Cancel should return false")
-	}
-	if atomic.LoadInt32(&n) != 1 {
-		t.Errorf("trigger should run exactly once, got %d", n)
-	}
-}

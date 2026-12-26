@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/scc"
@@ -31,12 +32,19 @@ func Range(f func(Module) bool) {
 	}
 }
 
-// Start 应用程序启动
-// @param waitForSystemExit 阻塞模式等待系统关闭系统，程序不会直接退出
-// @param mods 需注册的模块
-
+// Start 启动应用。启动完成后才接受 Close，阻塞模式下继续监听信号并等待退出。
 func Start(waitForSystemExit bool, mods ...Module) {
+	if !phase.CompareAndSet(phase.Init, phase.Starting) {
+		return
+	}
 	modules = append(modules, mods...)
+	defer func() {
+		// 启动主动中止（例如 Process 返回 false）时由 Start 收尾。
+		if phase.CompareAndSet(phase.Starting, phase.Stopped) {
+			finish()
+		}
+	}()
+
 	var err error
 	if err = Config.Init(); err != nil {
 		logger.Fatal("Config.Init err:%v", err)
@@ -49,18 +57,6 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	}
 
 	logger.Info("App Starting")
-	if !phase.CompareAndSet(phase.Init, phase.Starting) {
-		return
-	}
-	// 启动中途返回仍由 Start 收尾。进入 Started 后交给 stop，
-	// 非阻塞启动返回时进程仍在运行，不能提前发停止事件或关日志。
-	started := false
-	defer func() {
-		if !started {
-			finish()
-		}
-	}()
-
 	if err = emit(EventTypBegin, true); err != nil {
 		logger.Fatal("App Start error:%v", err)
 		return
@@ -88,9 +84,6 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	showConfig()
 	//=========================启动模块=============================
 	for _, v := range modules {
-		if !phase.Is(phase.Starting) {
-			return
-		}
 		if err = v.Start(); err != nil {
 			logger.Fatal("mod[%v] start err:%v", v.Id(), err)
 		} else {
@@ -102,16 +95,8 @@ func Start(waitForSystemExit bool, mods ...Module) {
 		return
 	}
 
-	// sealEvents 启动完成后封板(由 Cosgo.Start 在 EventTypStarted 发完后调用)。
-	// 封板时钟统一由 phase 包承载,session 等其他需要封板的模块直接读 phase.Sealed(),
-	// 根包不再级联调用各自的 Seal* 函数
-	//启动完成,推进 phase 至 Started:封板时钟统一由 phase 承载,
-	started = phase.CompareAndSet(phase.Starting, phase.Started)
-	if !started {
-		return
-	}
-	//事件表根/session、业务自定义的"仅启动期注册"守卫都直接读 phase.Sealed(),
-	//不再需要根包逐一级联调用各自的 Seal* 函数(见 phase 包)
+	// 启动事件全部返回后封板，此时才允许关机。
+	phase.Set(phase.Started)
 	Options.Banner()
 
 	if waitForSystemExit {
@@ -119,10 +104,25 @@ func Start(waitForSystemExit bool, mods ...Module) {
 	}
 }
 
-// Close 外部关闭程序,返回本次调用是否为执行者(见 stop):true=本次调用执行了停止,
-// false=已有停止在进行(立即返回,不等待不重入)。
+// Close 异步发起关机。启动未完成、已有一轮关机在执行或已退出时返回 false。
+// true 表示本次请求已受理。
+// 模块关闭失败后可再次调用。主协程可通过 WaitForSystemExit 等待退出。
 func Close() bool {
-	return stop()
+	if !closing.CompareAndSwap(false, true) {
+		return false
+	}
+	from := phase.Get()
+	switch from {
+	case phase.Started:
+		phase.Set(phase.Stopping)
+	case phase.Stopping:
+		// 上一轮关闭失败，只重试失败的模块。
+	default:
+		closing.Store(false)
+		return false
+	}
+	go stop(from)
+	return true
 }
 
 func showConfig() {
@@ -149,48 +149,45 @@ func showConfig() {
 	logger.Info(strings.Join(log, "\n"))
 }
 
-// stop 尝试执行停止流程,返回本次调用是否为执行者(2026-12-22 F9 定稿:纯状态,无 Once/channel)。
-//
-// 正常序列:EventTypStopping 广播(仅从 Started 进入)→ scc.Cancel → 逆序模块 Close
-// → scc.Wait → finish()(退出自检与日志)→ **phase.Set(Stopped) 为最后一条语句**——
-// Stopped 即「停止流程全部完成」,等待者只看 phase,无旁路完成位。
-//
-// 执行者由 phase CAS 裁决:后到者直接返回 false,不等不阻塞——等待是主协程
-// (WaitForSystemExit,见 signal.go)的职责;其它调用方(含模块 Close/监听器内误调)
-// 立即返回,不存在旧版「等自己走完」的自锁陷阱。
-//
-// EventTypStopping 在 scc.Cancel 之前发出:此时协程、模块、监听都还在运行,业务可以在这里
-// 停止受理、做完已受理的工作、把数据存好。监听器执行多久就阻塞多久,cosgo 不设时限,
-// 时限由监听器自己控制;监听器返回的错误按 Fatal 级记日志(见 emit),不中断停止流程。
-//
-// ⚠ 启动期(Starting 段)调用可能与 Start 的 Starting→Started 迁移撞车:CAS 失败返回
-// false,本次停止请求落空,调用方重试即可;主协程路径不会遇到(其 stop 只在 Start
-// 完成后的信号循环退出时执行)。从 Init/Starting 进入的关闭不广播 Stopping(半初始
-// 化模块无保存语义),收尾 finish 由 Start 的 defer 补上(见 Start)。
-func stop() bool {
-	from := phase.Get()
-	if from >= phase.Stopping {
-		return false //已有停止在进行:本次调用不是执行者
-	}
-	if !phase.CompareAndSet(from, phase.Stopping) {
-		return false
-	}
+// closing 只标记本轮关闭是否正在执行。失败后保留 Stopping，允许下一轮重试。
+var closing atomic.Bool
+var pendingClose []Module
+
+// stop 独立于全局 SCC 执行，避免等待自身退出。
+func stop(from phase.Type) {
+	defer closing.Store(false)
+
 	if from == phase.Started {
 		_ = emit(EventTypStopping, false)
+		logger.Info("App will stop")
+		pendingClose = slices.Clone(modules)
+		slices.Reverse(pendingClose)
 	}
+
+	// 原地保留失败项，重试顺序不变，已经关闭的模块不重复调用。
+	failed := pendingClose[:0]
+	for _, m := range pendingClose {
+		if err := closeModule(m); err != nil {
+			logger.Error("mod[%v] close err:%v", m.Id(), err)
+			failed = append(failed, m)
+		} else {
+			logger.Info("mod [%v] stopped", m.Id())
+		}
+	}
+	pendingClose = failed
+	if len(failed) > 0 {
+		logger.Alert("仍有 %d 个模块关闭失败，等待下一次退出信号或 Close 重试", len(failed))
+		return
+	}
+	pendingClose = nil
+
+	// 模块关闭可能需要等待全局执行池中的已准入任务。全部成功后再停止执行池。
 	scc.Cancel()
-	logger.Info("App will stop")
-	for _, module := range slices.Backward(modules) {
-		closeModule(module)
-	}
 	if err := scc.Wait(0); err != nil {
 		logger.Warn("App Stop Error:%v", err)
 	}
-	if from == phase.Started {
-		finish() //退出自检、EventTypStopped、logger.Close()
-	}
-	phase.Set(phase.Stopped) //🔴 最后一条:含 finish 全部完成
-	return true
+	finish()
+	phase.Set(phase.Stopped)
 }
 
 func finish() {
@@ -203,15 +200,11 @@ func finish() {
 	_ = logger.Close()
 }
 
-func closeModule(m Module) {
+func closeModule(m Module) (err error) {
 	defer func() {
-		if err := recover(); err != nil {
-			logger.Info("mod[%v] close err:%v", m.Id(), err)
+		if e := recover(); e != nil {
+			err = fmt.Errorf("panic: %v", e)
 		}
 	}()
-	if err := m.Close(); err != nil {
-		logger.Info("mod[%v] close err:%v", m.Id(), err)
-	} else {
-		logger.Info("mod [%v] stopped", m.Id())
-	}
+	return m.Close()
 }

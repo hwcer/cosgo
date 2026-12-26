@@ -35,7 +35,7 @@ type SCC struct {
 	cancel         context.CancelFunc // 取消函数，用于取消所有子上下文
 	Catch          func(error)        // 异常捕获函数，默认控制台打印
 	Context        context.Context    // 根上下文
-	handle         []func()           // 服务器关闭时执行的函数列表
+	handle         []func()           // 服务器关闭时执行的函数列表(cosweb 等外部仓在用,勿删)
 }
 
 // GO 启动一个普通的协程。

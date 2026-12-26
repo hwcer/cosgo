@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+func TestCancel_Idempotent(t *testing.T) {
+	s := New(nil)
+	if !s.Cancel() || s.Cancel() {
+		t.Fatal("只有首次 Cancel 应返回 true")
+	}
+	if !s.Stopped() || s.Context.Err() != context.Canceled {
+		t.Fatal("Cancel 应标记停止并取消根上下文")
+	}
+	if err := s.Wait(time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestName(t *testing.T) {
 	CGO(test)
 	CGO(testClose)

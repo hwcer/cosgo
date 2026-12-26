@@ -79,7 +79,7 @@ func Set(t Type) {
 }
 
 // CompareAndSet 从 old 迁移到 new:当前恰为 old 才推进并返回 true。
-// 启动与关闭并发时，防止启动方把已经停止的阶段改回 Started。
+// Start 用它确保只有一个调用方可以从 Init 进入 Starting。
 func CompareAndSet(old, next Type) bool {
 	return current.CompareAndSwap(int32(old), int32(next))
 }
